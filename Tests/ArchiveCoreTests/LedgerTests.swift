@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import ArchiveCore
 
@@ -205,5 +206,205 @@ import Testing
         #expect(try ledger.stats(for: "X").removedAtSource == 1)
         #expect(Set(try ledger.pending(for: "X", limit: 10).map(\.id)) == ["a1", "b1"])
         #expect(try ledger.pending(for: "X", limit: 10).first { $0.id == "b1" }?.scope == "folder:B")
+    }
+
+    // MARK: Nothing missed
+
+    @Test func problemsAreRecordedAndClearedOnSuccess() throws {
+        let ledger = try memory()
+        let a = item("a"), b = item("b"), gone = item("gone")
+        try ledger.recordScan([a, b, gone], scope: "photos", at: t0)
+        try ledger.recordProblem(a, for: "A", reason: "Gone from the source before it could be copied.", at: t0)
+        try ledger.recordProblem(b, for: "A", reason: "first", at: t0)
+        try ledger.recordProblem(b, for: "A", reason: "second", at: t0.addingTimeInterval(60))
+        try ledger.recordProblem(gone, for: "A", reason: "nope", at: t0)
+        #expect(try ledger.problems(for: "B").isEmpty)
+        // A problem is not a copy: still pending, not counted, not in the sums, not the last copy.
+        #expect(try ledger.pending(for: "A", limit: 10).count == 3)
+        #expect(try ledger.stats(for: "A").copied == 0)
+        #expect(try ledger.checksums(for: "A").isEmpty)
+        #expect(try ledger.lastCopy(for: "A") == nil)
+        #expect(try ledger.auditCandidates(for: "A", limit: 10).isEmpty)
+
+        // An item gone from the source is not retried, so its copy problem is not listed.
+        try ledger.recordScan([a, b], scope: "photos", at: t0.addingTimeInterval(1))
+        #expect(try ledger.problems(for: "A") == [
+            ItemProblem(name: "b.jpg", scope: "photos", reason: "second", when: t0.addingTimeInterval(60)),
+            ItemProblem(name: "a.jpg", scope: "photos", reason: "Gone from the source before it could be copied.", when: t0),
+        ])
+
+        try ledger.markCopied(a, to: "A", result: result("Photos/a.jpg"), at: t0.addingTimeInterval(120))
+        #expect(try ledger.problems(for: "A").map(\.name) == ["b.jpg"])
+        #expect(try ledger.lastCopy(for: "A") == t0.addingTimeInterval(120))
+
+        // A failed copy of a newer version keeps the older copy as it was.
+        try ledger.recordScan([item("a", fingerprint: "f2"), b], scope: "photos", at: t0.addingTimeInterval(130))
+        try ledger.recordProblem(item("a", fingerprint: "f2"), for: "A", reason: "changed", at: t0.addingTimeInterval(140))
+        #expect(try ledger.checksums(for: "A").map(\.relativePath) == ["Photos/a.jpg"])
+        #expect(try ledger.auditCandidates(for: "A", limit: 10).map(\.relativePath) == ["Photos/a.jpg"])
+    }
+
+    @Test func auditProblemsAreListedUntilTheFileChecksOut() throws {
+        let ledger = try memory()
+        let a = item("a"), b = item("b")
+        try ledger.recordScan([a, b], scope: "photos", at: t0)
+        try ledger.markCopied(a, to: "A", result: result("Photos/a.jpg"), at: t0)
+        try ledger.markCopied(b, to: "A", result: result("Photos/b.jpg"), at: t0)
+
+        // Unreadable: listed, not re-queued, not marked checked, so still due.
+        try ledger.markUnreadable(relativePath: "Photos/a.jpg", for: "A", reason: "Couldn't be read to check it.", at: t0)
+        #expect(try ledger.problems(for: "A").map(\.reason) == ["Couldn't be read to check it."])
+        #expect(try ledger.pending(for: "A", limit: 10).isEmpty)
+        #expect(try ledger.auditDueCount(for: "A", before: t0) == 2)
+
+        // Bad: listed and re-queued.
+        try ledger.markAudited(relativePath: "Photos/b.jpg", for: "A", ok: false, reason: "Missing.", at: t0)
+        #expect(Set(try ledger.problems(for: "A").map(\.reason)) == ["Couldn't be read to check it.", "Missing."])
+        #expect(try ledger.pending(for: "A", limit: 10).map(\.id) == ["b"])
+
+        // Even once its item is gone from the source, a bad archived copy stays listed.
+        try ledger.recordScan([a], scope: "photos", at: t0.addingTimeInterval(1))
+        #expect(Set(try ledger.problems(for: "A").map(\.name)) == ["a.jpg", "b.jpg"])
+
+        try ledger.markAudited(relativePath: "Photos/a.jpg", for: "A", ok: true, at: t0.addingTimeInterval(2))
+        #expect(try ledger.problems(for: "A").map(\.name) == ["b.jpg"])
+    }
+
+    @Test func goodAuditKeepsACopyProblem() throws {
+        let ledger = try memory()
+        let a = item("a")
+        try ledger.recordScan([a], scope: "photos", at: t0)
+        try ledger.markCopied(a, to: "A", result: result("Photos/a.jpg"), at: t0)
+        let newer = item("a", fingerprint: "f2")
+        try ledger.recordScan([newer], scope: "photos", at: t0.addingTimeInterval(1))
+        try ledger.recordProblem(newer, for: "A", reason: "Timed out while copying.", at: t0.addingTimeInterval(2))
+        // The older copy checks out; the newer version still is not copied.
+        try ledger.markAudited(relativePath: "Photos/a.jpg", for: "A", ok: true, at: t0.addingTimeInterval(3))
+        #expect(try ledger.problems(for: "A").map(\.reason) == ["Timed out while copying."])
+    }
+
+    @Test func scopeCountsCountWhatTheLastScanSaw() throws {
+        let ledger = try memory()
+        let photos = [item("p1"), item("p2"), item("p3"), item("p4")]
+        let drive = [item("d1", kind: .driveFile, name: "d1.pdf"), item("d2", kind: .driveFile, name: "d2.pdf")]
+        try ledger.recordScan(photos, scope: "photos", at: t0)
+        try ledger.recordScan(drive, scope: "drive", at: t0)
+        for p in photos { try ledger.markCopied(p, to: "A", result: result("Photos/\(p.id).jpg"), at: t0) }
+        try ledger.markCopied(drive[0], to: "A", result: result("Drive/d1.pdf"), at: t0)
+        try ledger.recordProblem(drive[1], for: "A", reason: "x", at: t0)
+        // p4 is gone from the source; p3 changed and is not copied again yet; p2 failed its check.
+        try ledger.recordScan([photos[0], photos[1], item("p3", fingerprint: "f2")], scope: "photos", at: t0.addingTimeInterval(1))
+        try ledger.markAudited(relativePath: "Photos/p2.jpg", for: "A", ok: false, at: t0)
+
+        #expect(try ledger.scopeCounts(for: "A") == [
+            ScopeCount(scope: "drive", total: 2, verified: 1),
+            ScopeCount(scope: "photos", total: 3, verified: 1),
+        ])
+        #expect(try ledger.scopeCounts(for: "B") == [
+            ScopeCount(scope: "drive", total: 2, verified: 0),
+            ScopeCount(scope: "photos", total: 3, verified: 0),
+        ])
+    }
+
+    @Test func scopeCountSummaryGroupsDigits() {
+        #expect(ScopeCount(scope: "photos", total: 12_345, verified: 12_345).summary
+                == "12,345 of 12,345 copied and verified")
+        #expect(ScopeCount(scope: "drive", total: 1_234_567, verified: 999).summary
+                == "999 of 1,234,567 copied and verified")
+        #expect(ScopeCount(scope: "drive", total: 0, verified: 0).summary == "0 of 0 copied and verified")
+    }
+
+    @Test func auditIsDueWhenNeverCheckedOrCheckedOver30DaysAgo() throws {
+        let ledger = try memory()
+        let items = [item("never"), item("recent"), item("old")]
+        try ledger.recordScan(items, scope: "photos", at: t0)
+        for i in items {
+            try ledger.markCopied(i, to: "A", result: result("Photos/\(i.id).jpg", sha: "sha-\(i.id)"), at: t0)
+        }
+        let day: TimeInterval = 86_400
+        let now = t0.addingTimeInterval(100 * day)
+        try ledger.markAudited(relativePath: "Photos/recent.jpg", for: "A", ok: true, at: now.addingTimeInterval(-29 * day))
+        try ledger.markAudited(relativePath: "Photos/old.jpg", for: "A", ok: true, at: now.addingTimeInterval(-31 * day))
+        let cutoff = now.addingTimeInterval(-Auditor.recheckInterval)
+        let due = try ledger.auditDue(for: "A", before: cutoff)
+        #expect(due.map(\.relativePath) == ["Photos/never.jpg", "Photos/old.jpg"])
+        #expect(due.first?.sha256 == "sha-never")
+        #expect(try ledger.auditDueCount(for: "A", before: cutoff) == 2)
+        #expect(try ledger.auditDueCount(for: "B", before: cutoff) == 0)
+        // A copy that failed its check is copied again, not checked again.
+        try ledger.markAudited(relativePath: "Photos/never.jpg", for: "A", ok: false, at: now)
+        #expect(try ledger.auditDueCount(for: "A", before: cutoff) == 1)
+    }
+
+    @Test func checksumsAreEveryStoredHashByPath() throws {
+        let ledger = try memory()
+        let items = [item("b"), item("a"), item("c"), item("d")]
+        try ledger.recordScan(items, scope: "photos", at: t0)
+        try ledger.markCopied(items[0], to: "A", result: result("Photos/b.jpg", sha: "sha-b"), at: t0)
+        try ledger.markCopied(items[1], to: "A", result: result("Drive/a.jpg", sha: "sha-a"), at: t0)
+        try ledger.markCopied(items[2], to: "A", result: result("Photos/c.jpg", sha: "sha-c"), at: t0)
+        try ledger.markCopied(items[2], to: "B", result: result("Photos/c.jpg", sha: "sha-c"), at: t0)
+        try ledger.recordProblem(items[3], for: "A", reason: "x", at: t0)
+        // Gone from the source: still in the archive, so still listed.
+        try ledger.recordScan([items[1], items[2], items[3]], scope: "photos", at: t0.addingTimeInterval(1))
+        let sums = try ledger.checksums(for: "A")
+        #expect(sums.map(\.relativePath) == ["Drive/a.jpg", "Photos/b.jpg", "Photos/c.jpg"])
+        #expect(sums.map(\.sha256) == ["sha-a", "sha-b", "sha-c"])
+    }
+
+    @Test func upgradesAVersionZeroLedger() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("ledger.sqlite")
+
+        // The schema as first written, with no user_version set.
+        var db: OpaquePointer?
+        #expect(sqlite3_open(url.path, &db) == SQLITE_OK)
+        let old = """
+            CREATE TABLE items(
+                id TEXT NOT NULL, kind TEXT NOT NULL, scope TEXT NOT NULL, name TEXT NOT NULL, grp TEXT,
+                date REAL NOT NULL, size INTEGER NOT NULL, fingerprint TEXT NOT NULL,
+                last_seen REAL NOT NULL, removed_at REAL,
+                PRIMARY KEY(id, kind));
+            CREATE TABLE copies(
+                item_id TEXT NOT NULL, kind TEXT NOT NULL, destination TEXT NOT NULL,
+                fingerprint TEXT, path TEXT NOT NULL, sha256 TEXT NOT NULL,
+                copied_at REAL NOT NULL, audited_at REAL, audit_ok INTEGER,
+                PRIMARY KEY(item_id, kind, destination));
+            CREATE TABLE paths(
+                item_id TEXT NOT NULL, kind TEXT NOT NULL, path TEXT NOT NULL,
+                PRIMARY KEY(item_id, kind));
+            INSERT INTO items VALUES('a', 'photo', 'photos', 'a.jpg', NULL, 1700000000, 100, 'f1', 1700000000, NULL);
+            INSERT INTO items VALUES('b', 'photo', 'photos', 'b.jpg', NULL, 1700000000, 100, 'f1', 1700000000, NULL);
+            INSERT INTO copies VALUES('a', 'photo', 'A', 'f1', 'Photos/a.jpg', 'sha-a', 1700000000, NULL, NULL);
+            INSERT INTO paths VALUES('a', 'photo', 'Photos/a.jpg');
+            """
+        #expect(sqlite3_exec(db, old, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(db)
+
+        do {
+            let ledger = try Ledger(url: url)
+            #expect(try ledger.stats(for: "A").copied == 1)
+            #expect(try ledger.checksums(for: "A").map(\.sha256) == ["sha-a"])
+            try ledger.recordProblem(item("b"), for: "A", reason: "x", at: t0)
+            #expect(try ledger.problems(for: "A").map(\.name) == ["b.jpg"])
+        }
+        #expect(try userVersion(of: url) == Ledger.schemaVersion)
+        // Opening an up-to-date ledger again changes nothing.
+        let reopened = try Ledger(url: url)
+        #expect(try reopened.problems(for: "A").map(\.name) == ["b.jpg"])
+        #expect(try userVersion(of: url) == Ledger.schemaVersion)
+    }
+
+    private func userVersion(of url: URL) throws -> Int {
+        var db: OpaquePointer?
+        guard sqlite3_open(url.path, &db) == SQLITE_OK else { throw POSIXError(.EIO) }
+        defer { sqlite3_close(db) }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "PRAGMA user_version", -1, &stmt, nil) == SQLITE_OK else { throw POSIXError(.EIO) }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { throw POSIXError(.EIO) }
+        return Int(sqlite3_column_int(stmt, 0))
     }
 }

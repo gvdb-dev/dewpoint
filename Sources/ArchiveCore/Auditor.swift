@@ -1,18 +1,22 @@
-import CryptoKit
 import Foundation
 
-/// A slow checksum pass over files already copied. A file that reads fine but no longer
-/// matches, or has gone missing while the destination is present, is marked bad, which
-/// makes the item pending again. A destination that goes away stops the audit instead:
-/// nothing is marked bad because of a switched-off NAS.
+/// A checksum pass over files already copied: every copy that was never checked, or not in
+/// the last 30 days, is read back from the destination with caching off and hashed. A file
+/// that reads fine but no longer matches, or has gone missing while the destination is
+/// present, is marked bad, which makes the item pending again. A file that can't be read
+/// is listed as a problem and tried again next time. A destination that goes away stops the
+/// audit instead: nothing is marked bad because of a switched-off NAS.
 public struct Auditor: Sendable {
+    /// How long a checked copy is trusted before it is checked again.
+    public static let recheckInterval: TimeInterval = 30 * 86_400
+    static let mismatchReason = "Didn't match its checksum when checked. Copying it again."
+    static let missingReason = "Missing at the destination. Copying it again."
+
     private let ledger: Ledger
-    private let budgetBytes: Int64
     private let now: @Sendable () -> Date
 
-    public init(ledger: Ledger, budgetBytes: Int64 = 2_000_000_000, now: @escaping @Sendable () -> Date = Date.init) {
+    public init(ledger: Ledger, now: @escaping @Sendable () -> Date = Date.init) {
         self.ledger = ledger
-        self.budgetBytes = budgetBytes
         self.now = now
     }
 
@@ -31,44 +35,69 @@ public struct Auditor: Sendable {
         return isMissing(error) ? .missing : .unreadable
     }
 
-    public func run(destination: DestinationID,
-                    root: URL) async throws -> (checked: Int, bad: [String], unreadable: [String]) {
+    /// Checks every copy due at this destination, oldest check first. `shouldStop` is asked
+    /// before each file. Throws `WriteError.destinationGone` if the destination goes, and
+    /// `WriteError.cachingUnsupported` if it can't be read uncached; files already judged
+    /// keep their verdicts.
+    public func run(destination: DestinationID, root: URL,
+                    shouldStop: @escaping @Sendable () async -> Bool = { false })
+        async throws -> (checked: Int, bad: [String], unreadable: [String]) {
+        try await run(destination: destination, root: root, reader: SafeWriter(root: root, now: now),
+                      shouldStop: shouldStop)
+    }
+
+    /// As `run`, reading through `reader` (the engine's writer, so tests can change how it
+    /// turns caching off).
+    func run(destination: DestinationID, root: URL, reader: SafeWriter,
+             shouldStop: @escaping @Sendable () async -> Bool = { false })
+        async throws -> (checked: Int, bad: [String], unreadable: [String]) {
         guard Self.rootExists(root) else { throw WriteError.destinationGone }
         var checked = 0
         var bad: [String] = []
         var unreadable: [String] = []
-        var bytesRead: Int64 = 0
+        let cutoff = now().addingTimeInterval(-Self.recheckInterval)
 
-        for candidate in try ledger.auditCandidates(for: destination, limit: 100_000) {
+        for candidate in try ledger.auditDue(for: destination, before: cutoff) {
             try Task.checkCancellation()
+            if await shouldStop() { break }
             let url = root.appendingPathComponent(candidate.relativePath)
-            var outcome: Bool
-            var readable = true
+            var problem: String?
+            var outcome = true
             do {
-                let size = try Self.size(of: url)
-                if checked + unreadable.count > 0, bytesRead + size > budgetBytes { break }
-                bytesRead += size
-                outcome = try Self.sha256(of: url) == candidate.sha256
+                outcome = try reader.uncachedSHA256(of: url).hash == candidate.sha256
+                if !outcome { problem = Self.mismatchReason }
+            } catch WriteError.cachingUnsupported {
+                throw WriteError.cachingUnsupported
             } catch {
                 switch Self.classify(error, rootExists: Self.rootExists(root)) {
-                case .destinationGone: throw WriteError.destinationGone
-                case .missing: outcome = false
-                case .unreadable: outcome = true; readable = false
+                case .destinationGone:
+                    throw WriteError.destinationGone
+                case .missing:
+                    outcome = false
+                    problem = Self.missingReason
+                case .unreadable:
+                    // Not a verdict on the copy, so it is not copied again; it stays due.
+                    guard Self.rootExists(root) else { throw WriteError.destinationGone }
+                    try ledger.markUnreadable(relativePath: candidate.relativePath, for: destination,
+                                              reason: Self.unreadableReason(error), at: now())
+                    unreadable.append(candidate.relativePath)
+                    continue
                 }
             }
             // The share can drop between the read and now; do not record a verdict then.
             guard Self.rootExists(root) else { throw WriteError.destinationGone }
-            // An unreadable file is recorded as attempted (re-queues nothing) so it moves to
-            // the back of the queue instead of stalling every later audit.
-            try ledger.markAudited(relativePath: candidate.relativePath, for: destination, ok: outcome, at: now())
-            if !readable {
-                unreadable.append(candidate.relativePath)
-                continue
-            }
+            try ledger.markAudited(relativePath: candidate.relativePath, for: destination, ok: outcome,
+                                   reason: problem, at: now())
             checked += 1
             if !outcome { bad.append(candidate.relativePath) }
         }
         return (checked, bad, unreadable)
+    }
+
+    /// "Couldn't be read to check it: <reason>", kept short.
+    private static func unreadableReason(_ error: Error) -> String {
+        let detail = String(error.localizedDescription.prefix(80))
+        return detail.isEmpty ? "Couldn't be read to check it." : "Couldn't be read to check it: \(detail)"
     }
 
     private static func rootExists(_ root: URL) -> Bool {
@@ -84,20 +113,5 @@ public struct Auditor: Sendable {
             return underlying.domain == NSPOSIXErrorDomain && underlying.code == Int(ENOENT)
         }
         return false
-    }
-
-    private static func size(of url: URL) throws -> Int64 {
-        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
-        return (attributes[.size] as? NSNumber)?.int64Value ?? 0
-    }
-
-    private static func sha256(of url: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        while let chunk = try handle.read(upToCount: 1_048_576), !chunk.isEmpty {
-            hasher.update(data: chunk)
-        }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 }

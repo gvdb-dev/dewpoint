@@ -28,6 +28,18 @@ private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 /// resume without rescanning a NAS that is often switched off. Items removed at the source
 /// are marked, never forgotten. All access goes through one serial queue.
 public final class Ledger: @unchecked Sendable {
+    /// The schema this code writes, kept in `PRAGMA user_version`.
+    static let schemaVersion = 1
+    /// What takes a ledger from version n to n + 1, at index n. Only ever append.
+    private static let migrations: [String] = [
+        // 1: the last failure per item and destination. A row with an empty sha256 is a
+        // failed attempt only, not a copy.
+        """
+        ALTER TABLE copies ADD COLUMN last_error TEXT;
+        ALTER TABLE copies ADD COLUMN last_attempt REAL;
+        """,
+    ]
+
     private let queue = DispatchQueue(label: "dewpoint.ledger")
     private var db: OpaquePointer?
 
@@ -65,6 +77,7 @@ public final class Ledger: @unchecked Sendable {
                 CREATE INDEX IF NOT EXISTS items_pending ON items(removed_at, date);
                 CREATE INDEX IF NOT EXISTS items_scope ON items(scope, last_seen);
                 """)
+            try migrate()
         } catch {
             sqlite3_close(handle)
             db = nil
@@ -73,6 +86,24 @@ public final class Ledger: @unchecked Sendable {
     }
 
     deinit { sqlite3_close(db) }
+
+    /// Brings a ledger made by older code up to `schemaVersion`, one step at a time, each
+    /// step with its new version number in one transaction.
+    private func migrate() throws {
+        let version = Int(try query("PRAGMA user_version", []) { $0.int(0) }.first ?? 0)
+        guard version < Self.migrations.count else { return }
+        for step in version..<Self.migrations.count {
+            try exec("BEGIN IMMEDIATE")
+            do {
+                try exec(Self.migrations[step])
+                try exec("PRAGMA user_version = \(step + 1)")
+                try exec("COMMIT")
+            } catch {
+                try? exec("ROLLBACK")
+                throw error
+            }
+        }
+    }
 
     // MARK: Scanning
 
@@ -133,24 +164,58 @@ public final class Ledger: @unchecked Sendable {
         }
     }
 
+    /// Records a verified copy, which also clears any problem the item had there.
     public func markCopied(_ item: SourceItem, to destination: DestinationID,
                            result: WriteResult, at date: Date) throws {
         try queue.sync {
             try run("""
-                INSERT INTO copies(item_id, kind, destination, fingerprint, path, sha256, copied_at, audited_at, audit_ok)
-                VALUES(?, ?, ?, ?, ?, ?, ?, NULL, NULL)
+                INSERT INTO copies(item_id, kind, destination, fingerprint, path, sha256, copied_at, audited_at, audit_ok,
+                                   last_error, last_attempt)
+                VALUES(?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?7)
                 ON CONFLICT(item_id, kind, destination) DO UPDATE SET fingerprint = excluded.fingerprint,
                     path = excluded.path, sha256 = excluded.sha256, copied_at = excluded.copied_at,
-                    audited_at = NULL, audit_ok = NULL
+                    audited_at = NULL, audit_ok = NULL, last_error = NULL, last_attempt = excluded.last_attempt
                 """, [.text(item.id), .text(item.kind.rawValue), .text(destination), .text(item.fingerprint),
                       .text(result.relativePath), .text(result.sha256), .real(date.timeIntervalSince1970)])
+        }
+    }
+
+    /// Records why the item could not be copied to this destination. A copy already there
+    /// (of an older version) is kept as it is; the item stays pending.
+    public func recordProblem(_ item: SourceItem, for destination: DestinationID,
+                              reason: String, at date: Date) throws {
+        try queue.sync {
+            try run("""
+                INSERT INTO copies(item_id, kind, destination, fingerprint, path, sha256, copied_at, last_error, last_attempt)
+                VALUES(?, ?, ?, NULL, '', '', 0, ?, ?)
+                ON CONFLICT(item_id, kind, destination) DO UPDATE SET
+                    last_error = excluded.last_error, last_attempt = excluded.last_attempt
+                """, [.text(item.id), .text(item.kind.rawValue), .text(destination), .text(reason),
+                      .real(date.timeIntervalSince1970)])
+        }
+    }
+
+    /// Every item with a problem at this destination, latest first. An item gone from the
+    /// source is left out (it will not be copied again), unless its copy failed a check:
+    /// that copy may be the only one left.
+    public func problems(for destination: DestinationID) throws -> [ItemProblem] {
+        try queue.sync {
+            try query("""
+                SELECT i.name, i.scope, c.last_error, c.last_attempt
+                FROM copies c JOIN items i ON c.item_id = i.id AND c.kind = i.kind
+                WHERE c.destination = ? AND c.last_error IS NOT NULL AND (i.removed_at IS NULL OR c.audit_ok = 0)
+                ORDER BY c.last_attempt DESC, i.name, i.id
+                """, [.text(destination)]) { row in
+                ItemProblem(name: row.text(0), scope: row.text(1), reason: row.text(2),
+                            when: Date(timeIntervalSince1970: row.real(3)))
+            }
         }
     }
 
     /// When the most recent copy to this destination was made, or nil if none was.
     public func lastCopy(for destination: DestinationID) throws -> Date? {
         try queue.sync {
-            try query("SELECT MAX(copied_at) FROM copies WHERE destination = ?", [.text(destination)]) {
+            try query("SELECT MAX(copied_at) FROM copies WHERE destination = ? AND sha256 != ''", [.text(destination)]) {
                 $0.optionalReal(0).map(Date.init(timeIntervalSince1970:))
             }.first ?? nil
         }
@@ -202,16 +267,93 @@ public final class Ledger: @unchecked Sendable {
         }
     }
 
+    /// Copies that are believed good and due a check: never checked, or last checked
+    /// before `cutoff`. Never-checked first, then oldest check first.
+    public func auditDue(for destination: DestinationID, before cutoff: Date,
+                         limit: Int = Int.max) throws -> [(relativePath: String, sha256: String)] {
+        try queue.sync {
+            try query("""
+                SELECT path, sha256 FROM copies
+                WHERE destination = ? AND fingerprint IS NOT NULL AND (audited_at IS NULL OR audited_at < ?)
+                ORDER BY audited_at IS NOT NULL, audited_at, copied_at, path
+                LIMIT ?
+                """, [.text(destination), .real(cutoff.timeIntervalSince1970), .int(Int64(limit))]) {
+                (relativePath: $0.text(0), sha256: $0.text(1))
+            }
+        }
+    }
+
+    public func auditDueCount(for destination: DestinationID, before cutoff: Date) throws -> Int {
+        try queue.sync {
+            Int(try query("""
+                SELECT COUNT(*) FROM copies
+                WHERE destination = ? AND fingerprint IS NOT NULL AND (audited_at IS NULL OR audited_at < ?)
+                """, [.text(destination), .real(cutoff.timeIntervalSince1970)]) { $0.int(0) }.first ?? 0)
+        }
+    }
+
     /// A failed audit clears the copied fingerprint, so the item is pending again for
-    /// this destination and the next run copies it afresh.
-    public func markAudited(relativePath: String, for destination: DestinationID, ok: Bool, at date: Date) throws {
+    /// this destination and the next run copies it afresh; `reason` is listed as its
+    /// problem until then. A good audit clears a problem an earlier audit left.
+    public func markAudited(relativePath: String, for destination: DestinationID, ok: Bool,
+                            reason: String? = nil, at date: Date) throws {
+        try queue.sync {
+            if ok {
+                try run("""
+                    UPDATE copies SET audited_at = ?, audit_ok = 1,
+                        last_error = CASE WHEN audit_ok = 0 THEN NULL ELSE last_error END
+                    WHERE destination = ? AND path = ?
+                    """, [.real(date.timeIntervalSince1970), .text(destination), .text(relativePath)])
+            } else {
+                try run("""
+                    UPDATE copies SET audited_at = ?1, audit_ok = 0, fingerprint = NULL,
+                        last_error = ?2, last_attempt = ?1
+                    WHERE destination = ?3 AND path = ?4
+                    """, [.real(date.timeIntervalSince1970), .text(reason ?? "Failed its check. Copying it again."),
+                          .text(destination), .text(relativePath)])
+            }
+        }
+    }
+
+    /// A copy that could not be read to check it: listed as a problem, but neither counted
+    /// as checked nor copied again (the file may be fine), so the next audit tries it again.
+    public func markUnreadable(relativePath: String, for destination: DestinationID,
+                               reason: String, at date: Date) throws {
         try queue.sync {
             try run("""
-                UPDATE copies SET audited_at = ?, audit_ok = ?,
-                    fingerprint = CASE WHEN ? THEN fingerprint ELSE NULL END
+                UPDATE copies SET audit_ok = 0, last_error = ?, last_attempt = ?
                 WHERE destination = ? AND path = ?
-                """, [.real(date.timeIntervalSince1970), .int(ok ? 1 : 0), .int(ok ? 1 : 0),
-                      .text(destination), .text(relativePath)])
+                """, [.text(reason), .real(date.timeIntervalSince1970), .text(destination), .text(relativePath)])
+        }
+    }
+
+    // MARK: Completeness
+
+    /// Per scope, the items the latest scan saw, and how many of them have a verified copy
+    /// of their current version at this destination. Sorted by scope.
+    public func scopeCounts(for destination: DestinationID) throws -> [ScopeCount] {
+        try queue.sync {
+            try query("""
+                SELECT i.scope, COUNT(*),
+                    COALESCE(SUM(CASE WHEN c.fingerprint = i.fingerprint AND c.sha256 != '' THEN 1 ELSE 0 END), 0)
+                FROM items i LEFT JOIN copies c
+                  ON c.item_id = i.id AND c.kind = i.kind AND c.destination = ?
+                WHERE i.removed_at IS NULL
+                GROUP BY i.scope
+                ORDER BY i.scope
+                """, [.text(destination)]) { ScopeCount(scope: $0.text(0), total: Int($0.int(1)), verified: Int($0.int(2))) }
+        }
+    }
+
+    /// The stored hash of every file copied to this destination, by path (byte order).
+    /// Items gone from the source are included: their copies are still in the archive.
+    public func checksums(for destination: DestinationID) throws -> [(relativePath: String, sha256: String)] {
+        try queue.sync {
+            try query("""
+                SELECT path, sha256 FROM copies
+                WHERE destination = ? AND sha256 != '' AND path != ''
+                ORDER BY path
+                """, [.text(destination)]) { (relativePath: $0.text(0), sha256: $0.text(1)) }
         }
     }
 

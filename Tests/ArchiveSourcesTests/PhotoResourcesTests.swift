@@ -80,3 +80,14 @@ private func types(_ planned: [(type: Int, name: String)]) -> [Int] { planned.ma
                                       edited: false)
     #expect(types(planned) == [photo])
 }
+
+@Test func albumTitleOrderIsStable() {
+    let albums: [(localIdentifier: String, title: String?, ids: [String])] = [
+        ("B-2", "Trip", ["x"]), ("A-1", "Trip", ["y"]), ("C-3", "trip", ["z"]), ("D-4", nil, ["w"]), ("E-5", "Notes.2026", []),
+    ]
+    // The album with the lowest identifier keeps the plain title, whatever order PhotoKit gives.
+    let expected = ["Trip": ["y"], "Trip (2)": ["x"], "trip (3)": ["z"], "Album": ["w"], "Notes.2026": []]
+    #expect(PhotosSource.albumLists(from: albums) == expected)
+    #expect(PhotosSource.albumLists(from: Array(albums.reversed())) == expected)
+    #expect(PhotosSource.albumLists(from: [albums[2], albums[0], albums[4], albums[1], albums[3]]) == expected)
+}

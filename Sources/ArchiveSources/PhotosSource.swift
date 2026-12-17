@@ -84,9 +84,11 @@ public final class PhotosSource: Source, AlbumListing {
     }
 
     /// The resource's size in bytes, or 0 if unknown (Shared Album photos report 0, and the
-    /// engine then skips its size check).
+    /// engine then skips its size check). The key is not public API, so it is read only if
+    /// the resource still answers to it; otherwise KVC would raise and end the app.
     private static func fileSize(of resource: PHAssetResource) -> Int64 {
-        (resource.value(forKey: "fileSize") as? Int64) ?? 0
+        guard resource.responds(to: NSSelectorFromString("fileSize")) else { return 0 }
+        return (resource.value(forKey: "fileSize") as? Int64) ?? 0
     }
 
     // MARK: Export
@@ -134,7 +136,7 @@ public final class PhotosSource: Source, AlbumListing {
 
     /// User albums (regular ones, also those in folders; not smart or shared albums) as
     /// album title -> item ids of each asset's original photo or video. A repeated title
-    /// gets a numbered one, as the archive does with file names.
+    /// gets a numbered one, as the archive does with file names (see `albumLists(from:)`).
     public func albumLists() async -> [String: [String]] {
         guard (try? Self.checkAccess()) != nil else { return [:] }
         return await withCheckedContinuation { (continuation: CheckedContinuation<[String: [String]], Never>) in
@@ -145,15 +147,11 @@ public final class PhotosSource: Source, AlbumListing {
     }
 
     private static func readAlbums() -> [String: [String]] {
-        var lists: [String: [String]] = [:]
-        var taken: Set<String> = []
-        let albums = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumRegular, options: nil)
-        for index in 0..<albums.count {
+        var albums: [(localIdentifier: String, title: String?, ids: [String])] = []
+        let collections = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumRegular, options: nil)
+        for index in 0..<collections.count {
             autoreleasepool {
-                let album = albums.object(at: index)
-                // Deduplicate as a file name, so a dot in the title is not read as an extension.
-                let file = Paths.deduplicated("\(album.localizedTitle ?? "Album").txt", taken: taken)
-                taken.insert(file)
+                let album = collections.object(at: index)
                 let assets = PHAsset.fetchAssets(in: album, options: fetchOptions(sources: [.typeUserLibrary]))
                 var ids: [String] = []
                 for i in 0..<assets.count {
@@ -161,8 +159,22 @@ public final class PhotosSource: Source, AlbumListing {
                     let type = asset.mediaType == .video ? PHAssetResourceType.video : .photo
                     ids.append("\(asset.localIdentifier)#\(type.rawValue)")
                 }
-                lists[String(file.dropLast(".txt".count))] = ids
+                albums.append((localIdentifier: album.localIdentifier, title: album.localizedTitle, ids: ids))
             }
+        }
+        return albumLists(from: albums)
+    }
+
+    /// Album title -> item ids, titles made unique. Albums are taken in `localIdentifier`
+    /// order, not PhotoKit's, so the same album keeps the same numbered title from run to run.
+    static func albumLists(from albums: [(localIdentifier: String, title: String?, ids: [String])]) -> [String: [String]] {
+        var lists: [String: [String]] = [:]
+        var taken: Set<String> = []
+        for album in albums.sorted(by: { $0.localIdentifier < $1.localIdentifier }) {
+            // Deduplicate as a file name, so a dot in the title is not read as an extension.
+            let file = Paths.deduplicated("\(album.title ?? "Album").txt", taken: taken)
+            taken.insert(file)
+            lists[String(file.dropLast(".txt".count))] = album.ids
         }
         return lists
     }

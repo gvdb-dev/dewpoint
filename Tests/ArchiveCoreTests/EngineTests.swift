@@ -778,4 +778,259 @@ private struct Rig {
         await rig.engine.runOnce(full: false)
         #expect(rig.exists("Albums/Trip.txt"))
     }
+
+    // MARK: Nothing missed
+
+    @Test func problemsListedAndCleared() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        rig.source.beforeExport.set { item in
+            if item.id == "b" { throw SourceError.gone(item.id) }
+            if item.id == "c" { throw CocoaError(.fileWriteOutOfSpace) }
+        }
+        await rig.engine.setBeforeReadBack { url in
+            if url.lastPathComponent.hasSuffix("-a.jpg") { try flipFirstByte(url) }
+        }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        let reasons = Dictionary(uniqueKeysWithValues: try rig.ledger.problems(for: rig.destination.id).map { ($0.name, $0.reason) })
+        #expect(reasons == [
+            "a.jpg": "Didn't match after writing to Synology.",
+            "b.jpg": "Gone from the source before it could be copied.",
+            "c.jpg": String(CocoaError(.fileWriteOutOfSpace).localizedDescription.prefix(80)),
+        ])
+        #expect(try rig.ledger.problems(for: rig.destination.id).allSatisfy { $0.scope == "photos" && $0.when == t0 })
+        #expect(await rig.engine.reports[rig.destination.id]?.problemCount == 3)
+
+        rig.source.beforeExport.set(nil)
+        await rig.engine.setBeforeReadBack(nil)
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
+        #expect(try rig.ledger.problems(for: rig.destination.id).isEmpty)
+        #expect(await rig.engine.reports[rig.destination.id]?.problemCount == 0)
+    }
+
+    @Test func destinationWideStopsRecordNoItemProblems() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        await rig.engine.setTurnOffCaching { _ in -1 }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        guard case .needsAttention = await rig.status() else { Issue.record("expected attention"); return }
+        #expect(try rig.ledger.problems(for: rig.destination.id).isEmpty)
+
+        await rig.engine.setTurnOffCaching(nil)
+        let resolver = rig.resolver
+        rig.source.beforeExport.set { item in
+            resolver.result.set(.failure(.away))
+            throw NSError(domain: NSCocoaErrorDomain, code: 512, userInfo: [
+                NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))])
+        }
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .waiting(lastSeen: t0))
+        #expect(try rig.ledger.problems(for: rig.destination.id).isEmpty)
+    }
+
+    @Test func scopeCountsMatch() async throws {
+        let drive = FakeSource(kinds: [.driveFile], scope: "drive", items: [
+            item("d1", daysOld: 4, kind: .driveFile, scope: "drive"),
+            item("d2", daysOld: 5, kind: .driveFile, scope: "drive"),
+        ])
+        drive.beforeExport.set { item in
+            if item.id == "d2" { throw SourceError.gone(item.id) }
+        }
+        let rig = try Rig(items: threeItems(), sources: [drive])
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        // Counts are there before anything is copied.
+        #expect(await rig.engine.reports[rig.destination.id]?.scopeCounts == [
+            ScopeCount(scope: "drive", total: 2, verified: 0),
+            ScopeCount(scope: "photos", total: 3, verified: 0),
+        ])
+        await rig.engine.runOnce(full: false)
+        let report = await rig.engine.reports[rig.destination.id]
+        #expect(report?.scopeCounts == [
+            ScopeCount(scope: "drive", total: 2, verified: 1),
+            ScopeCount(scope: "photos", total: 3, verified: 3),
+        ])
+        #expect(report?.scopeCounts.map(\.summary) == ["1 of 2 copied and verified", "3 of 3 copied and verified"])
+
+        drive.beforeExport.set(nil)
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.engine.reports[rig.destination.id]?.scopeCounts == [
+            ScopeCount(scope: "drive", total: 2, verified: 2),
+            ScopeCount(scope: "photos", total: 3, verified: 3),
+        ])
+    }
+
+    @Test func dueFilesAuditedWhenCaughtUp() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
+        // Every copy was checked once the run was caught up.
+        #expect(try rig.ledger.auditDueCount(for: rig.destination.id, before: t0) == 0)
+        #expect(await rig.engine.reports[rig.destination.id]?.auditDue == 0)
+
+        // A month later, one file has gone bad on the NAS.
+        let b = threeItems()[0]
+        try flipFirstByte(rig.root.appendingPathComponent(path(b)))
+        rig.clock.set(t0.addingTimeInterval(31 * 86_400))
+        await rig.engine.scanAll()
+        #expect(await rig.engine.reports[rig.destination.id]?.auditDue == 3)
+        await rig.engine.runOnce(full: false)
+        // Found, copied again at once, the damaged file kept as an old version.
+        #expect(rig.source.exported.get() == ["a", "b", "c", "b"])
+        #expect(try Data(contentsOf: rig.root.appendingPathComponent(path(b))) == Data(repeating: 7, count: 10))
+        #expect(rig.exists(".versions/\(path(b))"))
+        #expect(await rig.status() == .caughtUp(lastCopy: t0.addingTimeInterval(31 * 86_400)))
+        #expect(try rig.ledger.problems(for: rig.destination.id).isEmpty)
+        #expect(await rig.engine.reports[rig.destination.id]?.auditDue == 1)
+    }
+
+    @Test func noAuditUntilCaughtUp() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        rig.source.beforeExport.set { item in
+            if item.id == "b" { throw SourceError.gone(item.id) }
+        }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .copying(remaining: 1, eta: nil))
+        #expect(try rig.ledger.auditDueCount(for: rig.destination.id, before: t0) == 2)
+        #expect(await rig.engine.reports[rig.destination.id]?.auditDue == 2)
+    }
+
+    @Test func unreadableCopyIsAProblemAfterTheAudit() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        let a = rig.root.appendingPathComponent(path(item("a", daysOld: 1)))
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: a.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: a.path) }
+        rig.clock.set(t0.addingTimeInterval(31 * 86_400))
+        await rig.engine.runOnce(full: false)
+        #expect(try rig.ledger.problems(for: rig.destination.id).map(\.name) == ["a.jpg"])
+        #expect(rig.source.exported.get() == ["a", "b", "c"])
+        #expect(await rig.engine.reports[rig.destination.id]?.problemCount == 1)
+        #expect(await rig.engine.reports[rig.destination.id]?.auditDue == 1)
+    }
+
+    @Test func auditOnAShareThatCantBeReadUncachedNeedsAttention() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        await rig.engine.setTurnOffCaching { _ in -1 }
+        rig.clock.set(t0.addingTimeInterval(31 * 86_400))
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .needsAttention(
+            "Synology can't be checked after copying, so DewPoint won't copy to it. Try a different share."))
+        // Nothing judged: no problems, nothing copied again, all still due.
+        #expect(try rig.ledger.problems(for: rig.destination.id).isEmpty)
+        #expect(try rig.ledger.stats(for: rig.destination.id).pending == 0)
+        #expect(await rig.engine.reports[rig.destination.id]?.auditDue == 3)
+    }
+
+    @Test func fullCheckListsMissingFilesUntilCopiedAgain() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        let b = threeItems()[0]
+        try FileManager.default.removeItem(at: rig.root.appendingPathComponent(path(b)))
+        // Low on disk: the check runs, then copying pauses before b is copied again.
+        rig.disk.free.set(19 * gb)
+        await rig.engine.runOnce(full: true)
+        #expect(await rig.status() == .pausedLowDisk(free: 19 * gb))
+        #expect(try rig.ledger.problems(for: rig.destination.id).map(\.reason)
+                == ["Missing at the destination. Copying it again."])
+        rig.disk.free.set(100 * gb)
+        await rig.engine.runOnce(full: false)
+        #expect(try rig.ledger.problems(for: rig.destination.id).isEmpty)
+        #expect(rig.exists(path(b)))
+    }
+
+    @Test func sumsFileListsEveryCopy() async throws {
+        let odd = SourceItem(id: "odd", kind: .photo, scope: "photos", name: "new\nline My Photo.jpg", group: nil,
+                             date: t0, size: 12, fingerprint: "f-odd")
+        let drive = FakeSource(kinds: [.driveFile], scope: "drive", items: [
+            item("d1", daysOld: 4, kind: .driveFile, scope: "drive"),
+        ])
+        let rig = try Rig(items: threeItems() + [odd], sources: [drive])
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
+
+        let text = try String(contentsOf: rig.root.appendingPathComponent("SHA256SUMS"), encoding: .utf8)
+        #expect(text.hasSuffix("\n"))
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).dropLast().map(String.init)
+        let copies = try rig.ledger.checksums(for: rig.destination.id)
+        #expect(lines.count == 5)
+        #expect(copies.allSatisfy { !$0.relativePath.contains("\n") && !$0.relativePath.contains("\r") })
+        #expect(lines == copies.map { "\($0.sha256)  \($0.relativePath)" })
+        #expect(lines.map { Array($0.dropFirst(66).utf8) } == lines.map { Array($0.dropFirst(66).utf8) }.sorted { $0.lexicographicallyPrecedes($1) })
+        for line in lines {
+            #expect(line.wholeMatch(of: /[0-9a-f]{64}  [^\n]+/) != nil, "\(line)")
+            let hash = String(line.prefix(64)), relative = String(line.dropFirst(66))
+            let writer = SafeWriter(root: rig.root)
+            #expect(try writer.uncachedSHA256(of: rig.root.appendingPathComponent(relative)).hash == hash)
+        }
+        #expect(lines.contains { $0.hasSuffix("  Drive/d1.jpg") })
+        #expect(lines.contains { $0.hasSuffix("  Photos/2026/12/new_line My Photo.jpg") })
+
+        // The standard tool agrees, when it is there.
+        if FileManager.default.isExecutableFile(atPath: "/usr/bin/shasum") {
+            let check = Process()
+            check.executableURL = URL(fileURLWithPath: "/usr/bin/shasum")
+            check.arguments = ["-a", "256", "-c", "SHA256SUMS"]
+            check.currentDirectoryURL = rig.root
+            check.standardOutput = FileHandle.nullDevice
+            check.standardError = FileHandle.nullDevice
+            try check.run()
+            check.waitUntilExit()
+            #expect(check.terminationStatus == 0)
+        }
+
+        // Unchanged, it is left alone; a new copy rewrites it, keeping the old one.
+        await rig.engine.runOnce(full: false)
+        #expect(!rig.exists(".versions"))
+        rig.source.items.update { $0.append(item("e", daysOld: 0)) }
+        rig.clock.set(t0.addingTimeInterval(60))
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        let updated = try String(contentsOf: rig.root.appendingPathComponent("SHA256SUMS"), encoding: .utf8)
+        #expect(updated.split(separator: "\n").count == 6)
+        #expect(rig.exists(".versions/SHA256SUMS"))
+    }
+
+    @Test func sumsWaitUntilCaughtUp() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        rig.source.beforeExport.set { item in
+            if item.id == "b" { throw SourceError.gone(item.id) }
+        }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(!rig.exists("SHA256SUMS"))
+    }
+
+    @Test func emptiedAlbumIsWritten() async throws {
+        let photos = FakeAlbumSource(items: albumItems(), lists: ["Trip": ["a"], "Nothing yet": ["notCopied"]])
+        let rig = try Rig(items: [], sources: [photos])
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(rig.exists("Albums/Trip.txt"))
+        #expect(!rig.exists("Albums/Nothing yet.txt"))
+
+        photos.lists.set(["Trip": ["notCopied"], "Nothing yet": []])
+        await rig.engine.runOnce(full: false)
+        #expect(try Data(contentsOf: rig.root.appendingPathComponent("Albums/Trip.txt")).isEmpty)
+        #expect(rig.exists(".versions/Albums/Trip.txt"))
+        #expect(!rig.exists("Albums/Nothing yet.txt"))
+    }
 }

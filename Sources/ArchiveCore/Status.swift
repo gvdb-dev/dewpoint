@@ -10,3 +10,65 @@ public enum ArchiveStatus: Equatable, Sendable {
     /// User-facing English text saying what to do.
     case needsAttention(String)
 }
+
+/// How complete one destination's copy is, shown beside its `ArchiveStatus`.
+public struct DestinationReport: Equatable, Sendable {
+    /// One per source scope, sorted by scope.
+    public var scopeCounts: [ScopeCount]
+    /// Copies not checked in the last 30 days (or never).
+    public var auditDue: Int
+    /// Items with a problem; `Ledger.problems(for:)` lists them.
+    public var problemCount: Int
+
+    public init(scopeCounts: [ScopeCount], auditDue: Int, problemCount: Int) {
+        self.scopeCounts = scopeCounts
+        self.auditDue = auditDue
+        self.problemCount = problemCount
+    }
+}
+
+/// One source's items, as its latest scan saw them, and how many of those have a verified
+/// copy of their current version at a destination.
+public struct ScopeCount: Equatable, Sendable {
+    public var scope: String
+    public var total: Int
+    public var verified: Int
+
+    public init(scope: String, total: Int, verified: Int) {
+        self.scope = scope
+        self.total = total
+        self.verified = verified
+    }
+
+    /// "12,345 of 12,345 copied and verified". The same on every Mac, whatever its region.
+    public var summary: String {
+        "\(Self.grouped(verified)) of \(Self.grouped(total)) copied and verified"
+    }
+
+    private static func grouped(_ n: Int) -> String {
+        let formatter = NumberFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.numberStyle = .decimal
+        // en_US_POSIX does not group digits by itself.
+        formatter.usesGroupingSeparator = true
+        formatter.groupingSeparator = ","
+        formatter.groupingSize = 3
+        return formatter.string(from: NSNumber(value: n)) ?? String(n)
+    }
+}
+
+/// An item that could not be copied to a destination, or whose copy there failed a check.
+public struct ItemProblem: Equatable, Sendable {
+    public var name: String
+    public var scope: String
+    /// Short English text saying what went wrong.
+    public var reason: String
+    public var when: Date
+
+    public init(name: String, scope: String, reason: String, when: Date) {
+        self.name = name
+        self.scope = scope
+        self.reason = reason
+        self.when = when
+    }
+}

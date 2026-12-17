@@ -104,6 +104,11 @@ public struct SafeWriter: Sendable {
         }
     }
 
+    /// Whether something is at `relativePath` now.
+    func exists(_ relativePath: String) -> Bool {
+        FileManager.default.fileExists(atPath: root.appendingPathComponent(relativePath).path)
+    }
+
     /// Removes temp files left behind by a crash or a dropped connection. Returns how many.
     public func cleanupPartials() throws -> Int {
         guard rootExists() else { throw WriteError.destinationGone }

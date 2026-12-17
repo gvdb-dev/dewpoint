@@ -41,7 +41,7 @@ import Testing
         flipped[10] ^= 0xFF
         try flipped.write(to: env.root.appendingPathComponent(bad))
 
-        let result = try await Auditor(ledger: env.ledger).run(destination: "A", root: env.root)
+        let result = try await Auditor(ledger: env.ledger, now: { t0 }).run(destination: "A", root: env.root)
         #expect(result.checked == 2)
         #expect(result.bad == [bad])
         #expect(try env.ledger.pending(for: "A", limit: 10).map(\.id) == ["bad"])
@@ -52,25 +52,58 @@ import Testing
         let env = try Env()
         let path = try add(env, "gone", Data(repeating: 3, count: 10))
         try FileManager.default.removeItem(at: env.root.appendingPathComponent(path))
-        let result = try await Auditor(ledger: env.ledger).run(destination: "A", root: env.root)
+        let result = try await Auditor(ledger: env.ledger, now: { t0 }).run(destination: "A", root: env.root)
         #expect(result.bad == [path])
     }
 
-    @Test func auditStopsAtBudget() async throws {
+    @Test func onlyDueFilesAreChecked() async throws {
         let env = try Env()
-        for i in 0..<4 { try add(env, "f\(i)", Data(repeating: UInt8(i), count: 1000)) }
-        let result = try await Auditor(ledger: env.ledger, budgetBytes: 2500).run(destination: "A", root: env.root)
+        let day: TimeInterval = 86_400
+        let never = try add(env, "never", Data(repeating: 1, count: 10))
+        let recent = try add(env, "recent", Data(repeating: 2, count: 10))
+        let old = try add(env, "old", Data(repeating: 3, count: 10))
+        let now = t0.addingTimeInterval(100 * day)
+        try env.ledger.markAudited(relativePath: recent, for: "A", ok: true, at: now.addingTimeInterval(-29 * day))
+        try env.ledger.markAudited(relativePath: old, for: "A", ok: true, at: now.addingTimeInterval(-31 * day))
+        // Damaged, but checked recently: left for its next turn.
+        try flipFirstByte(env.root.appendingPathComponent(recent))
+
+        let result = try await Auditor(ledger: env.ledger, now: { now }).run(destination: "A", root: env.root)
         #expect(result.checked == 2)
-        // The rest is checked next time, oldest audit first.
-        let next = try await Auditor(ledger: env.ledger, budgetBytes: 2500).run(destination: "A", root: env.root)
-        #expect(next.checked == 2)
+        #expect(result.bad.isEmpty)
+        #expect(try env.ledger.auditDueCount(for: "A", before: now.addingTimeInterval(-Auditor.recheckInterval)) == 0)
+        _ = never
     }
 
-    @Test func alwaysChecksAtLeastOneFile() async throws {
+    @Test func checksEveryDueFileInOnePass() async throws {
         let env = try Env()
-        try add(env, "big", Data(repeating: 1, count: 1000))
-        let result = try await Auditor(ledger: env.ledger, budgetBytes: 10).run(destination: "A", root: env.root)
-        #expect(result.checked == 1)
+        for i in 0..<20 { try add(env, "f\(i)", Data(repeating: UInt8(i), count: 100_000)) }
+        let result = try await Auditor(ledger: env.ledger, now: { t0 }).run(destination: "A", root: env.root)
+        #expect(result.checked == 20)
+    }
+
+    @Test func auditStopsWhenAsked() async throws {
+        let env = try Env()
+        for i in 0..<4 { try add(env, "f\(i)", Data(repeating: UInt8(i), count: 10)) }
+        let asked = Locked(0)
+        let result = try await Auditor(ledger: env.ledger, now: { t0 }).run(destination: "A", root: env.root) {
+            asked.update { n -> Int in n += 1; return n } > 2
+        }
+        #expect(result.checked == 2)
+        #expect(try env.ledger.auditDueCount(for: "A", before: t0.addingTimeInterval(-Auditor.recheckInterval)) == 2)
+    }
+
+    @Test func readsWithCachingOff() async throws {
+        let env = try Env()
+        try add(env, "a", Data(repeating: 1, count: 10))
+        var reader = SafeWriter(root: env.root)
+        reader.turnOffCaching = { _ in -1 }
+        await #expect(throws: WriteError.cachingUnsupported) {
+            try await Auditor(ledger: env.ledger, now: { t0 }).run(destination: "A", root: env.root, reader: reader)
+        }
+        // Nothing is judged when the destination can't be read uncached.
+        #expect(try env.ledger.problems(for: "A").isEmpty)
+        #expect(try env.ledger.auditDueCount(for: "A", before: t0) == 1)
     }
 
     @Test func auditStopsWhenNASGoes() async throws {
@@ -78,12 +111,12 @@ import Testing
         try add(env, "a", Data(repeating: 1, count: 10))
         try FileManager.default.removeItem(at: env.root)
         await #expect(throws: WriteError.destinationGone) {
-            try await Auditor(ledger: env.ledger).run(destination: "A", root: env.root)
+            try await Auditor(ledger: env.ledger, now: { t0 }).run(destination: "A", root: env.root)
         }
         #expect(try env.ledger.pending(for: "A", limit: 10).isEmpty)
     }
 
-    @Test func unreadableFileDoesNotStallAudit() async throws {
+    @Test func unreadableFileIsAProblemNotOK() async throws {
         let env = try Env()
         let locked = try add(env, "a-locked", Data(repeating: 1, count: 10))
         try add(env, "b-fine", Data(repeating: 2, count: 10))
@@ -91,16 +124,35 @@ import Testing
         try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: lockedURL.path)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: lockedURL.path) }
 
-        // A small budget: the unreadable file uses up the first pass's turn.
-        let first = try await Auditor(ledger: env.ledger, budgetBytes: 10).run(destination: "A", root: env.root)
+        let first = try await Auditor(ledger: env.ledger, now: { t0 }).run(destination: "A", root: env.root)
         #expect(first.unreadable == [locked])
-        #expect(first.checked == 0)
+        #expect(first.checked == 1)
         #expect(first.bad.isEmpty)
+        // Not copied again (the copy may be fine), but listed, and still due.
         #expect(try env.ledger.pending(for: "A", limit: 10).isEmpty)
-        // The next pass starts with a file not yet attempted, not the unreadable one again.
-        let second = try await Auditor(ledger: env.ledger, budgetBytes: 10).run(destination: "A", root: env.root)
+        let problems = try env.ledger.problems(for: "A")
+        #expect(problems.map(\.name) == ["a-locked.jpg"])
+        #expect(problems.first?.reason.hasPrefix("Couldn't be read to check it") == true)
+        #expect(try env.ledger.auditDueCount(for: "A", before: t0.addingTimeInterval(-Auditor.recheckInterval)) == 1)
+
+        // Once it can be read and matches, the problem goes.
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: lockedURL.path)
+        let second = try await Auditor(ledger: env.ledger, now: { t0 }).run(destination: "A", root: env.root)
         #expect(second.checked == 1)
-        #expect(second.unreadable.isEmpty)
+        #expect(try env.ledger.problems(for: "A").isEmpty)
+    }
+
+    @Test func badFilesAreListedAsProblems() async throws {
+        let env = try Env()
+        let changed = try add(env, "changed", Data(repeating: 1, count: 10))
+        let gone = try add(env, "gone", Data(repeating: 2, count: 10))
+        try flipFirstByte(env.root.appendingPathComponent(changed))
+        try FileManager.default.removeItem(at: env.root.appendingPathComponent(gone))
+        let result = try await Auditor(ledger: env.ledger, now: { t0 }).run(destination: "A", root: env.root)
+        #expect(Set(result.bad) == [changed, gone])
+        let reasons = Dictionary(uniqueKeysWithValues: try env.ledger.problems(for: "A").map { ($0.name, $0.reason) })
+        #expect(reasons["changed.jpg"] == "Didn't match its checksum when checked. Copying it again.")
+        #expect(reasons["gone.jpg"] == "Missing at the destination. Copying it again.")
     }
 
     @Test func classifiesReadErrors() {

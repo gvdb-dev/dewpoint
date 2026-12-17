@@ -31,6 +31,8 @@ public actor Engine {
     private let fileExists: @Sendable (URL) throws -> Bool
 
     public private(set) var statuses: [DestinationID: ArchiveStatus] = [:]
+    /// Each destination's own status, before any source problem is laid over it.
+    private var ownStatuses: [DestinationID: ArchiveStatus] = [:]
     public private(set) var lastSeen: [DestinationID: Date] = [:]
     /// Attention text by source index, for sources that could not be read.
     private var sourceProblems: [Int: String] = [:]
@@ -107,9 +109,12 @@ public actor Engine {
                 // Keep what the ledger already knows; the next scan tries again.
             }
         }
-        if currentSourceProblem != nil {
-            for destination in destinations {
-                publish(statuses[destination.id] ?? .waiting(lastSeen: lastSeen[destination.id]), for: destination.id)
+        // Lay a new problem over each destination, or take a cleared one away.
+        for destination in destinations {
+            if let own = ownStatuses[destination.id] {
+                publish(own, for: destination.id)
+            } else if currentSourceProblem != nil {
+                publish(.waiting(lastSeen: lastSeen[destination.id]), for: destination.id)
             }
         }
     }
@@ -149,6 +154,7 @@ public actor Engine {
 
     /// Every status goes through here, so a source that needs attention stays visible.
     private func publish(_ status: ArchiveStatus, for destination: DestinationID) {
+        ownStatuses[destination] = status
         if case .needsAttention = status {
             statuses[destination] = status
         } else {
@@ -297,27 +303,44 @@ public actor Engine {
     /// Queues copies whose file is plainly missing (ENOENT) at the destination. Any other
     /// error stops the check, and the resolver is asked whether the destination is still
     /// there. Returns false if it is gone.
+    ///
+    /// An unmounted share makes every file look missing, so before a chunk's missing files
+    /// are queued, the root and their top folders (such as `Photos`) must still be there;
+    /// if not, nothing from that chunk is queued and the check stops.
     private func requeueMissing(for destination: Destination, root: URL) async -> Bool {
         guard let copies = try? ledger.auditCandidates(for: destination.id, limit: Int.max) else { return true }
         var start = 0
         while start < copies.count {
             if stopRequested { return true }
+            var missing: [String] = []
             for copy in copies[start..<min(start + Self.checkChunk, copies.count)] {
-                let exists: Bool
                 do {
-                    exists = try fileExists(root.appendingPathComponent(copy.relativePath))
+                    if try !fileExists(root.appendingPathComponent(copy.relativePath)) {
+                        missing.append(copy.relativePath)
+                    }
                 } catch {
-                    if case .success = await resolver.resolve(destination) { return true }
-                    return false
+                    return await destinationStillThere(destination)
                 }
-                if !exists {
-                    try? ledger.markAudited(relativePath: copy.relativePath, for: destination.id, ok: false, at: now())
+            }
+            if !missing.isEmpty {
+                let tops = Set(missing.compactMap { $0.split(separator: "/").first.map(String.init) })
+                let anchors = [root] + tops.sorted().map { root.appendingPathComponent($0) }
+                let anchored = anchors.allSatisfy { (try? fileExists($0)) == true }
+                guard anchored else { return await destinationStillThere(destination) }
+                for path in missing {
+                    try? ledger.markAudited(relativePath: path, for: destination.id, ok: false, at: now())
                 }
             }
             start += Self.checkChunk
             await Task.yield()
         }
         return true
+    }
+
+    /// Asked when the full check runs into something odd. Either way the check stops.
+    private func destinationStillThere(_ destination: Destination) async -> Bool {
+        if case .success = await resolver.resolve(destination) { return true }
+        return false
     }
 
     // MARK: Disk and progress

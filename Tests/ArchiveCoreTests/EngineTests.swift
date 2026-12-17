@@ -552,4 +552,69 @@ private struct Rig {
         // The clock never moves, so the first count is shown throughout.
         #expect(seen.get() == Array(repeating: .copying(remaining: 3, eta: nil), count: 3))
     }
+
+    @Test func vanishedMountDoesNotRequeueEverything() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+
+        // The share is unmounted at the first file checked: from then on every lstat is
+        // ENOENT, root included, and the probe fails.
+        let root = rig.root
+        let away = root.deletingLastPathComponent().appendingPathComponent("unmounted-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: away) }
+        let resolves = Locked(0)
+        let probe = ClosureResolver {
+            resolves.update { n -> Int in n += 1; return n } == 1 ? .success(root) : .failure(.away)
+        }
+        let unmounted = Locked(false)
+        let engine = Engine(ledger: rig.ledger, sources: [rig.source], destinations: [rig.destination],
+                            resolver: probe, disk: rig.disk, now: { t0 },
+                            fileExists: { url in
+                                if !unmounted.get() {
+                                    try FileManager.default.moveItem(at: root, to: away)
+                                    unmounted.set(true)
+                                }
+                                return try Engine.fileExists(url)
+                            })
+        await engine.runOnce(full: true)
+        #expect(await engine.statuses[rig.destination.id] == .waiting(lastSeen: t0))
+        #expect(try rig.ledger.stats(for: rig.destination.id).pending == 0)
+        #expect(rig.source.exported.get() == ["a", "b", "c"])
+    }
+
+    @Test func missingTopFolderDoesNotRequeueIt() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        try FileManager.default.removeItem(at: rig.root.appendingPathComponent("Photos"))
+        let calls = Locked(0)
+        let root = rig.root
+        let dropping = ClosureResolver {
+            calls.update { n -> Int in n += 1; return n } == 1 ? .success(root) : .failure(.away)
+        }
+        let engine = Engine(ledger: rig.ledger, sources: [rig.source], destinations: [rig.destination],
+                            resolver: dropping, disk: rig.disk, now: { t0 })
+        await engine.runOnce(full: true)
+        #expect(await engine.statuses[rig.destination.id] == .waiting(lastSeen: t0))
+        #expect(try rig.ledger.stats(for: rig.destination.id).pending == 0)
+    }
+
+    @Test func clearedSourceProblemClearsAttention() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        rig.source.scanError.set(SourceError.accessDenied("Photos"))
+        await rig.engine.scanAll()
+        #expect(await rig.status() == .needsAttention("Photos access is off. Turn it on in System Settings."))
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .needsAttention("Photos access is off. Turn it on in System Settings."))
+
+        rig.source.scanError.set(nil)
+        await rig.engine.scanAll()
+        #expect(await rig.status() == .caughtUp(lastCopy: nil))
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
+    }
 }

@@ -53,6 +53,23 @@ import Testing
                 == "N not seen for 7 days. 2 new items (\(size)) are only in iCloud.")
     }
 
+    @Test func lockedDestinationReminderHasNoNewItems() {
+        func locked(now: Date, stats: LedgerStats? = nil) -> Reminder? {
+            Reminders.due(lastSeen: t0, firstAdded: t0, clock: AwakeClock(), days: 7, now: now,
+                          pending: stats ?? pending, destinationName: "Home NAS", lastReminded: nil, checkOnly: true)
+        }
+        let reminder = locked(now: days(7))
+        #expect(reminder == .notSeenCheckOnly(destination: "Home NAS", days: 7))
+        #expect(reminder?.text == "Home NAS hasn't been seen for 7 days. Files already there haven't been checked since.")
+        #expect(reminder?.text.contains("new") == false)
+        #expect(locked(now: days(6)) == nil)
+        // Nothing waits for it, so pending doesn't matter; with no copies there, nothing to say.
+        #expect(locked(now: days(7), stats: LedgerStats(copied: 5, pending: 0, pendingBytes: 0, removedAtSource: 0)) != nil)
+        #expect(locked(now: days(7), stats: LedgerStats(copied: 0, pending: 12, pendingBytes: 1, removedAtSource: 0)) == nil)
+        #expect(Reminder.notSeenCheckOnly(destination: "N", days: 1).text
+                == "N hasn't been seen for 1 day. Files already there haven't been checked since.")
+    }
+
     @Test func caughtUpText() {
         #expect(Reminders.caughtUp(destinationName: "Home NAS").text == "Home NAS is caught up. Safe to switch off.")
         #expect(Reminders.caughtUpDue(copiedThisRun: 3, pendingAfter: 0))

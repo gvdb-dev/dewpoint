@@ -398,7 +398,8 @@ final class AppModel {
             if let reminder = Reminders.due(lastSeen: settings.lastSeen[id], firstAdded: firstAdded, clock: awake,
                                             days: settings.reminderDays, now: now, pending: stats,
                                             destinationName: destination.name,
-                                            lastReminded: settings.lastReminded[id]) {
+                                            lastReminded: settings.lastReminded[id],
+                                            checkOnly: !isActive(destination)) {
                 settings.lastReminded[id] = now
                 save()
                 await notify(reminder.text)

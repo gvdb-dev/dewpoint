@@ -20,6 +20,7 @@ public final class FolderSource: Source, @unchecked Sendable {
     ]
 
     public init(root: URL, kind: ItemKind, folderName: String?) {
+        precondition(kind != .folderFile || !(folderName ?? "").isEmpty, "a chosen folder needs a name")
         self.root = root
         self.kind = kind
         self.folderName = folderName
@@ -37,31 +38,60 @@ public final class FolderSource: Source, @unchecked Sendable {
               (try? FileManager.default.contentsOfDirectory(atPath: base.path)) != nil else {
             throw SourceError.accessDenied(root.path)
         }
+        let cancelled = CancelFlag()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[SourceItem], Error>) in
+                DispatchQueue.global(qos: .utility).async {
+                    do { continuation.resume(returning: try self.walk(base, cancelled: cancelled)) }
+                    catch { continuation.resume(throwing: error) }
+                }
+            }
+        } onCancel: {
+            cancelled.set()
+        }
+    }
+
+    /// A partial list would look like deletions to the ledger, so any failure fails the scan.
+    private func walk(_ base: URL, cancelled: CancelFlag) throws -> [SourceItem] {
+        // The enumerator reports fully resolved paths (/private/var, not /var), so compare against those.
+        let real = realpath(base.path, nil).map { ptr -> String in
+            defer { free(ptr) }
+            return String(cString: ptr)
+        } ?? base.path
+        let basePath = real.hasSuffix("/") ? real : real + "/"
+        let label = folderName ?? "iCloud Drive"
+        let firstFailure = FirstFailure()
+        func relativePath(_ url: URL) -> String {
+            url.path.hasPrefix(basePath) ? String(url.path.dropFirst(basePath.count)) : url.lastPathComponent
+        }
         guard let walker = FileManager.default.enumerator(
             at: base, includingPropertiesForKeys: Self.resourceKeys,
-            options: [.skipsHiddenFiles], errorHandler: { _, _ in true }) else {
+            options: [.skipsHiddenFiles], errorHandler: { url, _ in
+                firstFailure.record(relativePath(url))
+                return true
+            }) else {
             throw SourceError.accessDenied(root.path)
         }
 
-        let basePath = base.path.hasSuffix("/") ? base.path : base.path + "/"
         var items: [SourceItem] = []
         while let url = walker.nextObject() as? URL {
-            if Task.isCancelled { throw CancellationError() }
+            if cancelled.isSet { throw CancellationError() }
             let name = url.lastPathComponent
             if name.hasPrefix(".") || name == "Icon\r" {
                 walker.skipDescendants()
                 continue
             }
-            guard let values = try? url.resourceValues(forKeys: Set(Self.resourceKeys)) else { continue }
+            guard let values = try? url.resourceValues(forKeys: Set(Self.resourceKeys)) else {
+                firstFailure.record(relativePath(url))
+                continue
+            }
             if values.isDirectory == true {
                 if url.pathExtension.lowercased() == "photoslibrary" { walker.skipDescendants() }
                 continue
             }
             guard values.isRegularFile == true else { continue }
 
-            let full = url.resolvingSymlinksInPath().standardizedFileURL.path
-            guard full.hasPrefix(basePath) else { continue }
-            let relative = String(full.dropFirst(basePath.count))
+            let relative = relativePath(url)
             let folder = relative.split(separator: "/").dropLast().joined(separator: "/")
             let size = Int64(values.fileSize ?? values.totalFileSize ?? 0)
             let modified = values.contentModificationDate ?? Date(timeIntervalSince1970: 0)
@@ -70,6 +100,7 @@ public final class FolderSource: Source, @unchecked Sendable {
                 group: folder.isEmpty ? nil : folder, date: modified, size: size,
                 fingerprint: "\(size)-\(modified.timeIntervalSince1970)"))
         }
+        if let path = firstFailure.path { throw SourceError.accessDenied("\(label): \(path)") }
         return items
     }
 
@@ -109,4 +140,17 @@ public final class FolderSource: Source, @unchecked Sendable {
         for part in (item.group ?? "").split(separator: "/") { url.append(path: String(part)) }
         return url.appending(path: item.name)
     }
+}
+
+private final class CancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var isSet: Bool { lock.withLock { value } }
+    func set() { lock.withLock { value = true } }
+}
+
+private final class FirstFailure: @unchecked Sendable {
+    private let lock = NSLock()
+    private(set) var path: String?
+    func record(_ relative: String) { lock.withLock { if path == nil { path = relative } } }
 }

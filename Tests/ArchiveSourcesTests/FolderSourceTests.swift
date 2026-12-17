@@ -98,3 +98,17 @@ private func write(_ text: String, _ root: URL, _ path: String) throws {
     let source = FolderSource(root: root, kind: .folderFile, folderName: "X")
     await #expect(throws: SourceError.accessDenied(root.path)) { _ = try await source.scan() }
 }
+
+@Test func unreadableSubfolderFailsTheScan() async throws {
+    let root = try makeTree()
+    let locked = root.appending(path: "Locked")
+    defer {
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path)
+        try? FileManager.default.removeItem(at: root)
+    }
+    try write("a", root, "ok.txt")
+    try write("b", root, "Locked/secret.txt")
+    try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: locked.path)
+    let source = FolderSource(root: root, kind: .folderFile, folderName: "Scans")
+    await #expect(throws: SourceError.accessDenied("Scans: Locked")) { _ = try await source.scan() }
+}

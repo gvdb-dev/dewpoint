@@ -28,6 +28,9 @@ public actor Engine {
     static let progressInterval: TimeInterval = 1
     /// A source that can report its changes is still scanned in full at least this often.
     public static let fullScanInterval: TimeInterval = 7 * 86_400
+    /// A full Photos scan that finds fewer than this share of the items the ledger has
+    /// (or none) marks nothing removed: more likely a Photos hiccup than a mass deletion.
+    static let photosScanFloor = 0.5
 
     private let ledger: Ledger
     private let sources: [any Source]
@@ -296,13 +299,28 @@ public actor Engine {
                     kind = "full scan"
                 }
             }
+            var liveBefore: Int?
             if completeKinds == nil {
                 token = await tracking?.changeToken()
+                if tracking != nil, source.kinds.contains(.photo) {
+                    liveBefore = try? ledger.liveItemCount(scope: source.scope)
+                }
                 log?("\(name): full scan started")
                 try await source.scan(into: recorder)
             }
             // A scan that was stopped may have missed items, so it removes nothing.
             try Task.checkCancellation()
+            // Found: items recorded, and assets seen whose files couldn't be listed this time.
+            let found = recorder.count + recorder.leftAsTheyWere
+            if let liveBefore, found == 0 || Double(found) < Double(liveBefore) * Self.photosScanFloor {
+                // What it found is kept (it is only ever added); nothing is marked removed, and
+                // the change token stays, so the next scan is in full again.
+                log?("\(name): full scan found \(ScopeCount.grouped(found)) of "
+                     + "\(ScopeCount.grouped(liveBefore)) items, so nothing was marked removed")
+                sourceProblems[index] = nil
+                refreshReports()
+                return
+            }
             try recorder.finish(kinds: completeKinds, at: now())
             if tracking != nil {
                 try ledger.recordScanState(scope: source.scope, changeToken: token,

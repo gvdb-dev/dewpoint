@@ -254,6 +254,14 @@ public final class Ledger: @unchecked Sendable {
         }
     }
 
+    /// Items of `scope` not marked removed at the source.
+    public func liveItemCount(scope: String) throws -> Int {
+        try queue.sync {
+            Int(try query("SELECT COUNT(*) FROM items WHERE scope = ? AND removed_at IS NULL",
+                          [.text(scope)]) { $0.int(0) }.first ?? 0)
+        }
+    }
+
     /// Keeps the token taken before a scan of `scope` that completed and, for a full scan,
     /// when it started. A nil token is forgotten, so the next scan is a full one.
     public func recordScanState(scope: String, changeToken: Data?, fullScanStarted: Date?) throws {

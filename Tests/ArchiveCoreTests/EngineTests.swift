@@ -1934,6 +1934,30 @@ private struct ByIDResolver: DestinationResolver {
         return (rig, photos)
     }
 
+    @Test func fullPhotosScanThatFindsTooLittleRemovesNothing() async throws {
+        let four = threeAssets() + [asset("d", daysOld: 4)]
+        let (rig, photos) = try trackingRig(four)
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll(full: true)
+        #expect(try rig.ledger.scanState(scope: "library").changeToken == Data("t1".utf8))
+        // A library that comes back with under half its photos (or none) is more likely a
+        // Photos hiccup than a mass deletion.
+        for found in [[asset("a", daysOld: 1)], []] {
+            photos.inner.items.set(found)
+            photos.token.set(Data("t2".utf8))
+            await rig.engine.scanAll(full: true)
+            #expect(try rig.ledger.stats(for: rig.destination.id).removedAtSource == 0)
+            #expect(try rig.ledger.scanState(scope: "library").changeToken == Data("t1".utf8))
+        }
+        #expect(rig.logged.get().contains("library: full scan found 1 of 4 items, so nothing was marked removed"))
+        #expect(rig.logged.get().contains("library: full scan found 0 of 4 items, so nothing was marked removed"))
+        // Half or more is taken as it is.
+        photos.inner.items.set(Array(four.prefix(2)))
+        await rig.engine.scanAll(full: true)
+        #expect(try rig.ledger.stats(for: rig.destination.id).removedAtSource == 2)
+        #expect(try rig.ledger.scanState(scope: "library").changeToken == Data("t2".utf8))
+    }
+
     @Test func changesOnlyScanUpsertsAndRemoves() async throws {
         let (rig, photos) = try trackingRig(threeAssets())
         defer { rig.cleanUp() }

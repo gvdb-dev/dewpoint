@@ -273,7 +273,8 @@ private struct Boom: Error {}
         #expect(readBacks.get() == 1)
         #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(".versions").path))
 
-        let changed = try await writer.writeIfChanged(relativePath: "Albums/Trip.txt", data: Data("a\nb\n".utf8))
+        let changed = try await writer.writeIfChanged(relativePath: "Albums/Trip.txt", data: Data("a\nb\n".utf8),
+                                                      previous: (first.sha256, first.size))
         #expect(readBacks.get() == 2)
         #expect(changed.versionedPrevious == nil)
         #expect(try String(contentsOf: root.appendingPathComponent("Albums/Trip.txt"), encoding: .utf8) == "a\nb\n")
@@ -284,8 +285,9 @@ private struct Boom: Error {}
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let writer = SafeWriter(root: root, now: { utc("2026-12-17T09:05:03Z") })
-        try await writer.writeIfChanged(relativePath: "SHA256SUMS", data: Data("one\n".utf8))
-        let changed = try await writer.writeIfChanged(relativePath: "SHA256SUMS", data: Data("one\ntwo\n".utf8))
+        let first = try await writer.writeIfChanged(relativePath: "SHA256SUMS", data: Data("one\n".utf8))
+        let changed = try await writer.writeIfChanged(relativePath: "SHA256SUMS", data: Data("one\ntwo\n".utf8),
+                                                      previous: (first.sha256, first.size))
         // Replaced in place, still through a verified temp file, with no old version kept.
         #expect(changed.versionedPrevious == nil)
         #expect(try String(contentsOf: root.appendingPathComponent("SHA256SUMS"), encoding: .utf8) == "one\ntwo\n")
@@ -296,6 +298,42 @@ private struct Boom: Error {}
         _ = try await writer.write(relativePath: "Drive/n.txt", expectedSize: 1) { try $0.write(Data("a".utf8)) }
         let user = try await writer.write(relativePath: "Drive/n.txt", expectedSize: 1) { try $0.write(Data("b".utf8)) }
         #expect(user.versionedPrevious == ".versions/Drive/n.txt/2026-12-17 090503 n.txt")
+    }
+
+    @Test func existingUserFileIsVersionedNotReplaced() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let writer = SafeWriter(root: root, now: { utc("2026-12-17T09:05:03Z") })
+        let target = root.appendingPathComponent("SHA256SUMS")
+        try Data("mine\n".utf8).write(to: target)
+
+        // Not what the app wrote last (nothing, or something else): kept as an old version.
+        let first = try await writer.writeIfChanged(relativePath: "SHA256SUMS", data: Data("ours\n".utf8))
+        #expect(first.versionedPrevious == ".versions/SHA256SUMS/2026-12-17 090503 SHA256SUMS")
+        try Data("mine again\n".utf8).write(to: target)
+        let second = try await writer.writeIfChanged(relativePath: "SHA256SUMS", data: Data("ours\n".utf8),
+                                                     previous: (first.sha256, first.size))
+        #expect(second.versionedPrevious != nil)
+        let kept = try FileManager.default.contentsOfDirectory(atPath: root.appendingPathComponent(".versions/SHA256SUMS").path)
+        #expect(kept.count == 2)
+        #expect(try String(contentsOf: target, encoding: .utf8) == "ours\n")
+    }
+
+    @Test func unchangedAppFileIsNotRead() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let reads = Locked(0)
+        var writer = SafeWriter(root: root)
+        writer.turnOffCaching = { fd in reads.update { $0 += 1 }; return fcntl(fd, F_NOCACHE, 1) }
+        let data = Data("same\n".utf8)
+        let first = try await writer.writeIfChanged(relativePath: "SHA256SUMS", data: data)
+        let readsAfterWrite = reads.get()
+        try await writer.writeIfChanged(relativePath: "SHA256SUMS", data: data, previous: (first.sha256, first.size))
+        #expect(reads.get() == readsAfterWrite)
+        // Gone, it is written again.
+        try FileManager.default.removeItem(at: root.appendingPathComponent("SHA256SUMS"))
+        try await writer.writeIfChanged(relativePath: "SHA256SUMS", data: data, previous: (first.sha256, first.size))
+        #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("SHA256SUMS").path))
     }
 
     @Test func writeIfChangedIsVerified() async throws {

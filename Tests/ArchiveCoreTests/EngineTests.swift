@@ -180,6 +180,8 @@ private struct Rig {
         await rig.engine.runOnce(full: false)
         #expect(rig.source.exported.get() == ["a", "b", "c"])
         #expect(try rig.ledger.pending(for: rig.destination.id, limit: 10).map(\.id) == ["b"])
+        #expect(try rig.ledger.problems(for: rig.destination.id).map(\.reason)
+                == ["Changed at the source while it was being copied."])
         #expect(!rig.exists(path(threeItems()[0])))
         #expect(rig.source.released.get().contains("b"))
         guard case .copying(remaining: 1, _) = await rig.status() else {
@@ -1113,8 +1115,116 @@ private struct Rig {
         #expect(try rig.ledger.auditDueCount(for: rig.destination.id, before: cutoff) == 0)
         #expect(try rig.ledger.auditDueCount(for: other.id, before: cutoff) == 0)
     }
-}
 
+    @Test func unreadableFilesDontStarveTheAudit() async throws {
+        let items = ["a1", "a2", "b1", "b2", "b3"].enumerated().map { item($1, daysOld: $0 + 1) }
+        let rig = try Rig(items: items)
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        let locked = ["a1", "a2"].map { id in rig.root.appendingPathComponent(path(items.first { $0.id == id }!)) }
+        for url in locked { try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: url.path) }
+        defer { for url in locked { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path) } }
+        rig.clock.set(t0.addingTimeInterval(31 * 86_400))
+        // Each check takes 10 minutes: two per 15-minute slice.
+        let clock = rig.clock
+        await rig.engine.setBeforeAuditCheck { clock.update { $0 = $0.addingTimeInterval(10 * 60) } }
+        for _ in 0..<3 { await rig.engine.runOnce(full: false) }
+        // The unreadable pair went first once, then waited behind the rest: all of b got checked.
+        let cutoff = clock.get().addingTimeInterval(-Auditor.recheckInterval)
+        let due = try rig.ledger.auditDue(for: rig.destination.id, before: cutoff, limit: 10).map(\.relativePath)
+        #expect(due.count == 2)
+        #expect(due.allSatisfy { $0.hasSuffix("/a1.jpg") || $0.hasSuffix("/a2.jpg") })
+        #expect(await rig.engine.reports[rig.destination.id]?.problemCount == 2)
+        #expect(await rig.engine.reports[rig.destination.id]?.scopeCounts
+                == [ScopeCount(scope: "photos", total: 5, verified: 3)])
+    }
+
+    @Test func existingUserFileIsVersionedNotReplaced() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        try Data("the user's own list\n".utf8).write(to: rig.root.appendingPathComponent("SHA256SUMS"))
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        // Theirs is kept as an old version; ours takes the name.
+        let versions = rig.root.appendingPathComponent(".versions/SHA256SUMS")
+        let kept = try FileManager.default.contentsOfDirectory(atPath: versions.path)
+        #expect(kept.count == 1)
+        #expect(try String(contentsOf: versions.appendingPathComponent(kept[0]), encoding: .utf8) == "the user's own list\n")
+        #expect(try String(contentsOf: rig.root.appendingPathComponent("SHA256SUMS"), encoding: .utf8).hasSuffix("c.jpg\n"))
+
+        // From then on it is ours: replaced in place, and not even read while unchanged.
+        let reads = Locked(0)
+        await rig.engine.setTurnOffCaching { fd in reads.update { $0 += 1 }; return fcntl(fd, F_NOCACHE, 1) }
+        await rig.engine.runOnce(full: false)
+        #expect(reads.get() == 0)
+        rig.source.items.update { $0.append(item("d", daysOld: 0)) }
+        rig.clock.set(t0.addingTimeInterval(60))
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: versions.path).count == 1)
+        #expect(try String(contentsOf: rig.root.appendingPathComponent("SHA256SUMS"), encoding: .utf8)
+            .split(separator: "\n").count == 4)
+    }
+
+    @Test func checksumsFailureIsReported() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        // Something the writer can't replace sits where the file goes.
+        try FileManager.default.createDirectory(at: rig.root.appendingPathComponent("SHA256SUMS"),
+                                                withIntermediateDirectories: true)
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
+        let error = await rig.engine.reports[rig.destination.id]?.checksumsError
+        #expect(error?.hasPrefix("Couldn't write SHA256SUMS: ") == true)
+
+        try FileManager.default.removeItem(at: rig.root.appendingPathComponent("SHA256SUMS"))
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.engine.reports[rig.destination.id]?.checksumsError == nil)
+        #expect(rig.exists("SHA256SUMS"))
+    }
+
+    @Test func itemWhoseSourceIsGoneIsAProblem() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        // Scanned by a folder source that has since been taken out of the settings.
+        try rig.ledger.recordScan([item("f", daysOld: 1, kind: .folderFile, scope: "folder:Old")],
+                                  scope: "folder:Old", at: t0)
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(try rig.ledger.problems(for: rig.destination.id).map(\.reason) == ["Its source is no longer set up."])
+    }
+
+    @Test func itemThatCantBeNamedIsAProblem() async throws {
+        let rig = try Rig(items: [])
+        defer { rig.cleanUp() }
+        let file = rig.root.deletingLastPathComponent().appendingPathComponent("ledger-\(UUID().uuidString).sqlite")
+        defer { for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: file.path + suffix) } }
+        let ledger = try Ledger(url: file)
+        var db: OpaquePointer?
+        #expect(sqlite3_open(file.path, &db) == SQLITE_OK)
+        #expect(sqlite3_exec(db, "CREATE TRIGGER fail_paths BEFORE INSERT ON paths BEGIN SELECT RAISE(ABORT, 'broken'); END;",
+                             nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(db)
+        let source = FakeSource(items: [item("a", daysOld: 1)])
+        let engine = Engine(ledger: ledger, sources: [source], destinations: [rig.destination],
+                            resolver: rig.resolver, disk: rig.disk, now: { t0 })
+        await engine.scanAll()
+        await engine.runOnce(full: false)
+        #expect(try ledger.problems(for: rig.destination.id).map(\.reason) == ["Couldn't give it a name in the archive."])
+    }
+
+    @Test func sourceAccessDeniedListsNoItems() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        rig.source.beforeExport.set { _ in throw SourceError.accessDenied("Photos") }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .needsAttention("Photos access is off. Turn it on in System Settings."))
+        #expect(try rig.ledger.problems(for: rig.destination.id).isEmpty)
+    }
+}
 /// Resolves each destination to its own folder.
 private struct ByIDResolver: DestinationResolver {
     let roots: [DestinationID: URL]

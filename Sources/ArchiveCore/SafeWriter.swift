@@ -22,9 +22,9 @@ public enum WriteError: Error, Equatable {
 /// The only way files reach the destination. Content is written to a hidden temp file
 /// next to the target, hashed as it is written, then read back from the destination with
 /// caching off and hashed again. Only when both hashes match is the temp file renamed into
-/// place, so a half-written or damaged file never has a real name. A user's file that is
-/// replaced is moved to `.versions`, never deleted; a file the app makes itself (album
-/// lists, `SHA256SUMS`) is replaced in place.
+/// place, so a half-written or damaged file never has a real name. A file that is replaced
+/// is moved to `.versions`, never deleted, unless it is a file the app made itself (an album
+/// list, `SHA256SUMS`) and is still just as the app wrote it: that one is replaced in place.
 public struct SafeWriter: Sendable {
     static let partialPrefix = ".partial-"
     static let chunkSize = 1_048_576
@@ -94,27 +94,46 @@ public struct SafeWriter: Sendable {
         }
     }
 
-    /// Writes `data` only if the file there now holds something else (or nothing), through
-    /// the same verified temp file as `write`. For files the app makes itself, such as album
-    /// lists and `SHA256SUMS`: they can be made again at any time, so the old one is replaced
-    /// in place rather than kept in `.versions`.
+    /// Writes a file the app makes itself (an album list, `SHA256SUMS`) through the same
+    /// verified temp file as `write`, only if the file there now holds something else (or
+    /// nothing). `previous` is what the app last wrote there, if anything:
+    /// - if it is `data` and the file still has its size, nothing is read or written;
+    /// - if the file on disk is still `previous`, it is replaced in place (the app can make
+    ///   it again at any time, so it is not kept in `.versions`);
+    /// - any other file there (say, the user's own) is moved to `.versions`, as with `write`.
     @discardableResult
-    public func writeIfChanged(relativePath: String, data: Data) async throws -> WriteResult {
+    public func writeIfChanged(relativePath: String, data: Data,
+                               previous: (sha256: String, size: Int64)? = nil) async throws -> WriteResult {
         guard rootExists() else { throw WriteError.destinationGone }
         let target = root.appendingPathComponent(relativePath)
         let hash = Self.hex(SHA256.hash(data: data))
+        let size = Int64(data.count)
+        let unchanged = WriteResult(relativePath: relativePath, size: size, sha256: hash, versionedPrevious: nil)
+        var keepPrevious = true
         do {
-            if FileManager.default.fileExists(atPath: target.path),
-               try uncachedSHA256(of: target).hash == hash {
-                return WriteResult(relativePath: relativePath, size: Int64(data.count), sha256: hash,
-                                   versionedPrevious: nil)
+            if let onDisk = try Self.sizeOfFile(at: target) {
+                if let previous, previous.sha256 == hash, previous.size == size, onDisk == size { return unchanged }
+                // Read only when the size says the file could be `data` or the app's last file.
+                if onDisk == size || onDisk == previous?.size {
+                    let diskHash = try uncachedSHA256(of: target).hash
+                    if diskHash == hash { return unchanged }
+                    keepPrevious = diskHash != previous?.sha256
+                }
             }
         } catch {
             throw failure(error)
         }
-        return try await write(relativePath: relativePath, expectedSize: Int64(data.count), keepPrevious: false) { sink in
+        return try await write(relativePath: relativePath, expectedSize: size, keepPrevious: keepPrevious) { sink in
             try sink.write(data)
         }
+    }
+
+    /// The size of the file at `url`, or nil if there is none (ENOENT).
+    private static func sizeOfFile(at url: URL) throws -> Int64? {
+        var info = stat()
+        if lstat(url.path, &info) == 0 { return Int64(info.st_size) }
+        if errno == ENOENT { return nil }
+        throw POSIXError.current()
     }
 
     /// Whether something is at `relativePath` now.

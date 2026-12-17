@@ -226,15 +226,26 @@ import Testing
         #expect(try ledger.lastCopy(for: "A") == nil)
         #expect(try ledger.auditCandidates(for: "A", limit: 10).isEmpty)
 
-        // An item gone from the source is not retried, so its copy problem is not listed.
+        // An item gone from the source keeps its problem: it never got copied.
         try ledger.recordScan([a, b], scope: "photos", at: t0.addingTimeInterval(1))
         #expect(try ledger.problems(for: "A") == [
-            ItemProblem(name: "b.jpg", scope: "photos", reason: "second", when: t0.addingTimeInterval(60)),
-            ItemProblem(name: "a.jpg", scope: "photos", reason: "Gone from the source before it could be copied.", when: t0),
+            ItemProblem(name: "b.jpg", scope: "photos", reason: "second", when: t0.addingTimeInterval(60),
+                        itemID: "b", kind: .photo),
+            ItemProblem(name: "a.jpg", scope: "photos", reason: "Gone from the source before it could be copied.",
+                        when: t0, itemID: "a", kind: .photo),
+            ItemProblem(name: "gone.jpg", scope: "photos", reason: "nope", when: t0, itemID: "gone", kind: .photo),
         ])
+        #expect(try ledger.problemCount(for: "A") == 3)
+
+        // Until the user dismisses it.
+        let seen = try #require(try ledger.problems(for: "A").first { $0.name == "gone.jpg" })
+        try ledger.dismissProblem(seen, for: "A")
+        #expect(try ledger.problems(for: "A").map(\.name) == ["b.jpg", "a.jpg"])
+        #expect(try ledger.problemCount(for: "B") == 0)
 
         try ledger.markCopied(a, to: "A", result: result("Photos/a.jpg"), at: t0.addingTimeInterval(120))
         #expect(try ledger.problems(for: "A").map(\.name) == ["b.jpg"])
+        #expect(try ledger.problemCount(for: "A") == 1)
         #expect(try ledger.lastCopy(for: "A") == t0.addingTimeInterval(120))
 
         // A failed copy of a newer version keeps the older copy as it was.
@@ -300,6 +311,11 @@ import Testing
             ScopeCount(scope: "drive", total: 2, verified: 1),
             ScopeCount(scope: "photos", total: 3, verified: 1),
         ])
+        // A copy the audit could not read is not counted until it reads fine again.
+        try ledger.markUnreadable(relativePath: "Drive/d1.pdf", for: "A", reason: "x", at: t0)
+        #expect(try ledger.scopeCounts(for: "A").first == ScopeCount(scope: "drive", total: 2, verified: 0))
+        try ledger.markAudited(relativePath: "Drive/d1.pdf", for: "A", ok: true, at: t0)
+        #expect(try ledger.scopeCounts(for: "A").first == ScopeCount(scope: "drive", total: 2, verified: 1))
         #expect(try ledger.scopeCounts(for: "B") == [
             ScopeCount(scope: "drive", total: 2, verified: 0),
             ScopeCount(scope: "photos", total: 3, verified: 0),
@@ -328,7 +344,7 @@ import Testing
         try ledger.markAudited(relativePath: "Photos/recent.jpg", for: "A", ok: true, at: now.addingTimeInterval(-29 * day))
         try ledger.markAudited(relativePath: "Photos/old.jpg", for: "A", ok: true, at: now.addingTimeInterval(-31 * day))
         let cutoff = now.addingTimeInterval(-Auditor.recheckInterval)
-        let due = try ledger.auditDue(for: "A", before: cutoff)
+        let due = try ledger.auditDue(for: "A", before: cutoff, limit: 10)
         #expect(due.map(\.relativePath) == ["Photos/never.jpg", "Photos/old.jpg"])
         #expect(due.first?.sha256 == "sha-never")
         #expect(try ledger.auditDueCount(for: "A", before: cutoff) == 2)
@@ -336,6 +352,30 @@ import Testing
         // A copy that failed its check is copied again, not checked again.
         try ledger.markAudited(relativePath: "Photos/never.jpg", for: "A", ok: false, at: now)
         #expect(try ledger.auditDueCount(for: "A", before: cutoff) == 1)
+    }
+
+    @Test func unreadableCopiesAreCheckedAfterTheOthers() throws {
+        let ledger = try memory()
+        let items = [item("a"), item("b"), item("c")]
+        try ledger.recordScan(items, scope: "photos", at: t0)
+        for i in items { try ledger.markCopied(i, to: "A", result: result("Photos/\(i.id).jpg"), at: t0) }
+        let now = t0.addingTimeInterval(40 * 86_400)
+        try ledger.markUnreadable(relativePath: "Photos/a.jpg", for: "A", reason: "x", at: now)
+        let cutoff = now.addingTimeInterval(-Auditor.recheckInterval)
+        // Still due, but behind the files not yet tried.
+        #expect(try ledger.auditDue(for: "A", before: cutoff, limit: 10).map(\.relativePath)
+                == ["Photos/b.jpg", "Photos/c.jpg", "Photos/a.jpg"])
+        #expect(try ledger.auditDue(for: "A", before: cutoff, limit: 1).map(\.relativePath) == ["Photos/b.jpg"])
+    }
+
+    @Test func appFilesAreRemembered() throws {
+        let ledger = try memory()
+        #expect(try ledger.appFile(for: "A", path: "SHA256SUMS") == nil)
+        try ledger.recordAppFile(for: "A", path: "SHA256SUMS", sha256: "one", size: 3)
+        try ledger.recordAppFile(for: "A", path: "SHA256SUMS", sha256: "two", size: 5)
+        #expect(try ledger.appFile(for: "A", path: "SHA256SUMS")?.sha256 == "two")
+        #expect(try ledger.appFile(for: "A", path: "SHA256SUMS")?.size == 5)
+        #expect(try ledger.appFile(for: "B", path: "SHA256SUMS") == nil)
     }
 
     @Test func checksumsAreEveryStoredHashByPath() throws {

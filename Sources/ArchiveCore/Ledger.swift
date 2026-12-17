@@ -29,7 +29,7 @@ private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 /// are marked, never forgotten. All access goes through one serial queue.
 public final class Ledger: @unchecked Sendable {
     /// The schema this code writes, kept in `PRAGMA user_version`.
-    static let schemaVersion = 1
+    static let schemaVersion = 2
     /// What takes a ledger from version n to n + 1, at index n. Only ever append.
     private static let migrations: [String] = [
         // 1: the last failure per item and destination. A row with an empty sha256 is a
@@ -37,6 +37,13 @@ public final class Ledger: @unchecked Sendable {
         """
         ALTER TABLE copies ADD COLUMN last_error TEXT;
         ALTER TABLE copies ADD COLUMN last_attempt REAL;
+        """,
+        // 2: what DewPoint last wrote to each file it makes itself (album lists, SHA256SUMS),
+        // so it replaces only its own file in place, and can skip unchanged ones unread.
+        """
+        CREATE TABLE app_files(
+            destination TEXT NOT NULL, path TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL,
+            PRIMARY KEY(destination, path));
         """,
     ]
 
@@ -195,20 +202,38 @@ public final class Ledger: @unchecked Sendable {
         }
     }
 
-    /// Every item with a problem at this destination, latest first. An item gone from the
-    /// source is left out (it will not be copied again), unless its copy failed a check:
-    /// that copy may be the only one left.
+    /// Every item with a problem at this destination, latest first. Items gone from the
+    /// source stay listed (what never got copied is what the user must see) until a copy
+    /// succeeds or the user dismisses the problem.
     public func problems(for destination: DestinationID) throws -> [ItemProblem] {
         try queue.sync {
             try query("""
-                SELECT i.name, i.scope, c.last_error, c.last_attempt
+                SELECT i.name, i.scope, c.last_error, c.last_attempt, c.item_id, c.kind
                 FROM copies c JOIN items i ON c.item_id = i.id AND c.kind = i.kind
-                WHERE c.destination = ? AND c.last_error IS NOT NULL AND (i.removed_at IS NULL OR c.audit_ok = 0)
+                WHERE c.destination = ? AND c.last_error IS NOT NULL
                 ORDER BY c.last_attempt DESC, i.name, i.id
                 """, [.text(destination)]) { row in
                 ItemProblem(name: row.text(0), scope: row.text(1), reason: row.text(2),
-                            when: Date(timeIntervalSince1970: row.real(3)))
+                            when: Date(timeIntervalSince1970: row.real(3)),
+                            itemID: row.text(4), kind: ItemKind(rawValue: row.text(5)) ?? .photo)
             }
+        }
+    }
+
+    public func problemCount(for destination: DestinationID) throws -> Int {
+        try queue.sync {
+            Int(try query("SELECT COUNT(*) FROM copies WHERE destination = ? AND last_error IS NOT NULL",
+                          [.text(destination)]) { $0.int(0) }.first ?? 0)
+        }
+    }
+
+    /// The user has seen the problem. It comes back if the item fails again.
+    public func dismissProblem(_ problem: ItemProblem, for destination: DestinationID) throws {
+        try queue.sync {
+            try run("""
+                UPDATE copies SET last_error = NULL
+                WHERE item_id = ? AND kind = ? AND destination = ?
+                """, [.text(problem.itemID), .text(problem.kind.rawValue), .text(destination)])
         }
     }
 
@@ -268,14 +293,19 @@ public final class Ledger: @unchecked Sendable {
     }
 
     /// Copies that are believed good and due a check: last checked, or if never checked
-    /// copied (a copy is read back as it is written), before `cutoff`. Oldest first.
+    /// copied (a copy is read back as it is written), before `cutoff`. Oldest first, except
+    /// that a copy that could not be read goes by its last attempt, so a few unreadable
+    /// files can't hold up all the others.
     public func auditDue(for destination: DestinationID, before cutoff: Date,
-                         limit: Int = Int.max) throws -> [(relativePath: String, sha256: String)] {
+                         limit: Int) throws -> [(relativePath: String, sha256: String)] {
         try queue.sync {
             try query("""
                 SELECT path, sha256 FROM copies
                 WHERE destination = ? AND fingerprint IS NOT NULL AND COALESCE(audited_at, copied_at) < ?
-                ORDER BY COALESCE(audited_at, copied_at), path
+                ORDER BY CASE WHEN audit_ok = 0
+                              THEN MAX(COALESCE(audited_at, copied_at), COALESCE(last_attempt, 0))
+                              ELSE COALESCE(audited_at, copied_at) END,
+                         path
                 LIMIT ?
                 """, [.text(destination), .real(cutoff.timeIntervalSince1970), .int(Int64(limit))]) {
                 (relativePath: $0.text(0), sha256: $0.text(1))
@@ -330,12 +360,14 @@ public final class Ledger: @unchecked Sendable {
     // MARK: Completeness
 
     /// Per scope, the items the latest scan saw, and how many of them have a verified copy
-    /// of their current version at this destination. Sorted by scope.
+    /// of their current version at this destination (one the last audit could not read does
+    /// not count until it is read or copied again). Sorted by scope.
     public func scopeCounts(for destination: DestinationID) throws -> [ScopeCount] {
         try queue.sync {
             try query("""
                 SELECT i.scope, COUNT(*),
-                    COALESCE(SUM(CASE WHEN c.fingerprint = i.fingerprint AND c.sha256 != '' THEN 1 ELSE 0 END), 0)
+                    COALESCE(SUM(CASE WHEN c.fingerprint = i.fingerprint AND c.sha256 != ''
+                                      AND COALESCE(c.audit_ok, 1) != 0 THEN 1 ELSE 0 END), 0)
                 FROM items i LEFT JOIN copies c
                   ON c.item_id = i.id AND c.kind = i.kind AND c.destination = ?
                 WHERE i.removed_at IS NULL
@@ -354,6 +386,26 @@ public final class Ledger: @unchecked Sendable {
                 WHERE destination = ? AND sha256 != '' AND path != ''
                 ORDER BY path
                 """, [.text(destination)]) { (relativePath: $0.text(0), sha256: $0.text(1)) }
+        }
+    }
+
+    // MARK: Files DewPoint makes
+
+    /// What DewPoint last wrote at `relativePath` on this destination, if anything.
+    public func appFile(for destination: DestinationID, path relativePath: String) throws -> (sha256: String, size: Int64)? {
+        try queue.sync {
+            try query("SELECT sha256, size FROM app_files WHERE destination = ? AND path = ?",
+                      [.text(destination), .text(relativePath)]) { (sha256: $0.text(0), size: $0.int(1)) }.first
+        }
+    }
+
+    public func recordAppFile(for destination: DestinationID, path relativePath: String,
+                              sha256: String, size: Int64) throws {
+        try queue.sync {
+            try run("""
+                INSERT INTO app_files(destination, path, sha256, size) VALUES(?, ?, ?, ?)
+                ON CONFLICT(destination, path) DO UPDATE SET sha256 = excluded.sha256, size = excluded.size
+                """, [.text(destination), .text(relativePath), .text(sha256), .int(size)])
         }
     }
 

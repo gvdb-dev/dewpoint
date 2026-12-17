@@ -57,11 +57,14 @@ public actor Engine {
     private var turnOffCaching: (@Sendable (Int32) -> Int32)?
     /// For tests: runs before each file the audit checks.
     private var beforeAuditCheck: (@Sendable () async -> Void)?
+    /// Why `SHA256SUMS` could not be written at a destination's last try.
+    private var checksumsErrors: [DestinationID: String] = [:]
 
     private enum Outcome {
         case copied
         /// Not copied for a reason on the source side; retried next run. The reason is
-        /// recorded as the item's problem, if there is one to tell (a cancelled copy has none).
+        /// recorded as the item's problem, unless there is none to tell (a cancelled copy) or
+        /// the whole source is shown as needing attention (access denied).
         case skipped(String?)
         /// The write failed at the destination for a reason other than it being gone.
         case failed(Error)
@@ -206,14 +209,11 @@ public actor Engine {
 
     /// For a destination whose run ended caught up: writes the album lists and
     /// `SHA256SUMS`, then checks the copies that are due, for at most `auditSlice`. Copies
-    /// found bad are copied again straight away.
+    /// found bad are copied again straight away, and the lists written again after.
     private func finish(_ destination: Destination, albums: [(file: String, ids: [String])]) async {
         guard case .success(let root) = await resolver.resolve(destination) else { return }
         let writer = makeWriter(root: root)
-        if await !writeAlbumLists(albums, with: writer) { return }
-        if stopRequested { return }
-        if await !writeChecksums(for: destination.id, with: writer) { return }
-        if stopRequested { return }
+        if await !writeLists(albums, to: destination.id, with: writer) { return }
 
         let auditor = Auditor(ledger: ledger, now: now)
         let bad: [String]
@@ -230,8 +230,31 @@ public actor Engine {
             return
         }
         if !bad.isEmpty, !stopRequested {
-            publish(await run(destination, full: false), for: destination.id)
+            let status = await run(destination, full: false)
+            publish(status, for: destination.id)
+            if case .caughtUp = status, !stopRequested {
+                _ = await writeLists(albums, to: destination.id, with: writer)
+            }
         }
+    }
+
+    /// The album lists, then `SHA256SUMS`. Returns false if the destination went away or
+    /// the run was stopped.
+    private func writeLists(_ albums: [(file: String, ids: [String])], to destination: DestinationID,
+                            with writer: SafeWriter) async -> Bool {
+        if await !writeAlbumLists(albums, to: destination, with: writer) { return false }
+        if stopRequested { return false }
+        if await !writeChecksums(for: destination, with: writer) { return false }
+        return !stopRequested
+    }
+
+    /// Writes a file the app makes itself, replacing it in place only if it is still the
+    /// one the app last wrote there (see `SafeWriter.writeIfChanged`), and remembers it.
+    private func writeAppFile(_ relativePath: String, _ data: Data, to destination: DestinationID,
+                              with writer: SafeWriter) async throws {
+        let previous = try ledger.appFile(for: destination, path: relativePath)
+        let result = try await writer.writeIfChanged(relativePath: relativePath, data: data, previous: previous)
+        try ledger.recordAppFile(for: destination, path: relativePath, sha256: result.sha256, size: result.size)
     }
 
     // MARK: Album lists
@@ -256,9 +279,10 @@ public actor Engine {
     /// Writes `Albums/<album>.txt` at a destination that is present and caught up: the archive paths of
     /// the album's items that have one, sorted, one per line. An album with none yet is
     /// left out, unless its list was written before: then it is emptied. Unchanged lists
-    /// are left as they are; changed ones keep their old version, as any file does.
+    /// are left as they are; changed ones are replaced (see `writeAppFile`).
     /// Returns false if the destination went away.
-    private func writeAlbumLists(_ albums: [(file: String, ids: [String])], with writer: SafeWriter) async -> Bool {
+    private func writeAlbumLists(_ albums: [(file: String, ids: [String])], to destination: DestinationID,
+                                 with writer: SafeWriter) async -> Bool {
         for album in albums {
             if stopRequested { return true }
             let relativePath = "Albums/\(album.file)"
@@ -268,7 +292,7 @@ public actor Engine {
             if paths.isEmpty, !writer.exists(relativePath) { continue }
             let text = paths.sorted().map { $0 + "\n" }.joined()
             do {
-                try await writer.writeIfChanged(relativePath: relativePath, data: Data(text.utf8))
+                try await writeAppFile(relativePath, Data(text.utf8), to: destination, with: writer)
             } catch WriteError.destinationGone {
                 return false
             } catch {
@@ -279,18 +303,20 @@ public actor Engine {
     }
 
     /// Writes `SHA256SUMS` at the root, in the format `shasum -a 256 -c` reads: for every
-    /// copied file, its hash, two spaces and its path from the root, sorted by path.
+    /// copied file, its hash, two spaces and its path from the root, sorted by path. A
+    /// failure is shown in the destination's report until a later write succeeds.
     /// Returns false if the destination went away.
     private func writeChecksums(for destination: DestinationID, with writer: SafeWriter) async -> Bool {
-        guard let sums = try? ledger.checksums(for: destination) else { return true }
-        if sums.isEmpty, !writer.exists(Self.checksumsFile) { return true }
-        let text = sums.map { "\($0.sha256)  \($0.relativePath)\n" }.joined()
         do {
-            try await writer.writeIfChanged(relativePath: Self.checksumsFile, data: Data(text.utf8))
+            let sums = try ledger.checksums(for: destination)
+            if sums.isEmpty, !writer.exists(Self.checksumsFile) { return true }
+            let text = sums.map { "\($0.sha256)  \($0.relativePath)\n" }.joined()
+            try await writeAppFile(Self.checksumsFile, Data(text.utf8), to: destination, with: writer)
+            checksumsErrors[destination] = nil
         } catch WriteError.destinationGone {
             return false
         } catch {
-            // Written again after the next run that ends caught up.
+            checksumsErrors[destination] = "Couldn't write \(Self.checksumsFile): \(Self.shortReason(error))"
         }
         return true
     }
@@ -300,8 +326,9 @@ public actor Engine {
         let cutoff = now().addingTimeInterval(-Auditor.recheckInterval)
         guard let counts = try? ledger.scopeCounts(for: destination),
               let due = try? ledger.auditDueCount(for: destination, before: cutoff),
-              let problems = try? ledger.problems(for: destination) else { return }
-        reports[destination] = DestinationReport(scopeCounts: counts, auditDue: due, problemCount: problems.count)
+              let problems = try? ledger.problemCount(for: destination) else { return }
+        reports[destination] = DestinationReport(scopeCounts: counts, auditDue: due, problemCount: problems,
+                                                 checksumsError: checksumsErrors[destination])
     }
 
     /// Lets the current file finish, then stops the run.
@@ -457,7 +484,8 @@ public actor Engine {
             outcome = .destinationGone
         } catch SourceError.accessDenied {
             sourceProblems[index] = Self.accessMessage(for: source)
-            outcome = .skipped(Self.accessMessage(for: source))
+            // The source's own attention text covers every item, so none is listed.
+            outcome = .skipped(nil)
         } catch is SourceError {
             outcome = .skipped("Gone from the source before it could be copied.")
         } catch WriteError.sizeMismatch {

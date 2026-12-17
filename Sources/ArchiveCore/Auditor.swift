@@ -15,6 +15,8 @@ public struct Auditor: Sendable {
 
     private let ledger: Ledger
     private let now: @Sendable () -> Date
+    /// Due copies fetched from the ledger at a time; tests make it small.
+    var fetchSize = 1_000
 
     public init(ledger: Ledger, now: @escaping @Sendable () -> Date = Date.init) {
         self.ledger = ledger
@@ -61,40 +63,49 @@ public struct Auditor: Sendable {
         let started = now()
         let cutoff = started.addingTimeInterval(-Self.recheckInterval)
 
-        for candidate in try ledger.auditDue(for: destination, before: cutoff) {
-            try Task.checkCancellation()
-            if now().timeIntervalSince(started) >= timeLimit { break }
-            if await shouldStop() { break }
-            let url = root.appendingPathComponent(candidate.relativePath)
-            var problem: String?
-            var outcome = true
-            do {
-                outcome = try reader.uncachedSHA256(of: url).hash == candidate.sha256
-                if !outcome { problem = Self.mismatchReason }
-            } catch WriteError.cachingUnsupported {
-                throw WriteError.cachingUnsupported
-            } catch {
-                switch Self.classify(error, rootExists: Self.rootExists(root)) {
-                case .destinationGone:
-                    throw WriteError.destinationGone
-                case .missing:
-                    outcome = false
-                    problem = Self.missingReason
-                case .unreadable:
-                    // Not a verdict on the copy, so it is not copied again; it stays due.
-                    guard Self.rootExists(root) else { throw WriteError.destinationGone }
-                    try ledger.markUnreadable(relativePath: candidate.relativePath, for: destination,
-                                              reason: Self.unreadableReason(error), at: now())
-                    unreadable.append(candidate.relativePath)
-                    continue
+        // Files tried in this pass. Unreadable ones stay due (sorted last), so a fetch that
+        // brings back only these means every other due file has been seen.
+        var attempted: Set<String> = []
+        fetching: while true {
+            let batch = try ledger.auditDue(for: destination, before: cutoff, limit: fetchSize)
+                .filter { !attempted.contains($0.relativePath) }
+            if batch.isEmpty { break }
+            for candidate in batch {
+                try Task.checkCancellation()
+                if now().timeIntervalSince(started) >= timeLimit { break fetching }
+                if await shouldStop() { break fetching }
+                attempted.insert(candidate.relativePath)
+                let url = root.appendingPathComponent(candidate.relativePath)
+                var problem: String?
+                var outcome = true
+                do {
+                    outcome = try reader.uncachedSHA256(of: url).hash == candidate.sha256
+                    if !outcome { problem = Self.mismatchReason }
+                } catch WriteError.cachingUnsupported {
+                    throw WriteError.cachingUnsupported
+                } catch {
+                    switch Self.classify(error, rootExists: Self.rootExists(root)) {
+                    case .destinationGone:
+                        throw WriteError.destinationGone
+                    case .missing:
+                        outcome = false
+                        problem = Self.missingReason
+                    case .unreadable:
+                        // Not a verdict on the copy, so it is not copied again; it stays due.
+                        guard Self.rootExists(root) else { throw WriteError.destinationGone }
+                        try ledger.markUnreadable(relativePath: candidate.relativePath, for: destination,
+                                                  reason: Self.unreadableReason(error), at: now())
+                        unreadable.append(candidate.relativePath)
+                        continue
+                    }
                 }
+                // The share can drop between the read and now; do not record a verdict then.
+                guard Self.rootExists(root) else { throw WriteError.destinationGone }
+                try ledger.markAudited(relativePath: candidate.relativePath, for: destination, ok: outcome,
+                                       reason: problem, at: now())
+                checked += 1
+                if !outcome { bad.append(candidate.relativePath) }
             }
-            // The share can drop between the read and now; do not record a verdict then.
-            guard Self.rootExists(root) else { throw WriteError.destinationGone }
-            try ledger.markAudited(relativePath: candidate.relativePath, for: destination, ok: outcome,
-                                   reason: problem, at: now())
-            checked += 1
-            if !outcome { bad.append(candidate.relativePath) }
         }
         return (checked, bad, unreadable)
     }

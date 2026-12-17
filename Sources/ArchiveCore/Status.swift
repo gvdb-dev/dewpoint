@@ -19,11 +19,14 @@ public struct DestinationReport: Equatable, Sendable {
     public var auditDue: Int
     /// Items with a problem; `Ledger.problems(for:)` lists them.
     public var problemCount: Int
+    /// Why `SHA256SUMS` could not be written at the last try, if it could not.
+    public var checksumsError: String?
 
-    public init(scopeCounts: [ScopeCount], auditDue: Int, problemCount: Int) {
+    public init(scopeCounts: [ScopeCount], auditDue: Int, problemCount: Int, checksumsError: String? = nil) {
         self.scopeCounts = scopeCounts
         self.auditDue = auditDue
         self.problemCount = problemCount
+        self.checksumsError = checksumsError
     }
 }
 
@@ -64,11 +67,16 @@ public struct ItemProblem: Equatable, Sendable {
     /// Short English text saying what went wrong.
     public var reason: String
     public var when: Date
+    /// Which item, for `Ledger.dismissProblem`.
+    public var itemID: String
+    public var kind: ItemKind
 
-    public init(name: String, scope: String, reason: String, when: Date) {
+    public init(name: String, scope: String, reason: String, when: Date, itemID: String, kind: ItemKind) {
         self.name = name
         self.scope = scope
         self.reason = reason
         self.when = when
+        self.itemID = itemID
+        self.kind = kind
     }
 }

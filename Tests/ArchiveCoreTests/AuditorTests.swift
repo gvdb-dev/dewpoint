@@ -84,6 +84,21 @@ import Testing
         #expect(result.checked == 20)
     }
 
+    @Test(.timeLimit(.minutes(1))) func fetchesDueFilesInPages() async throws {
+        let env = try Env()
+        let locked = try add(env, "a-locked", Data(repeating: 9, count: 10))
+        for i in 0..<6 { try add(env, "f\(i)", Data(repeating: UInt8(i), count: 10)) }
+        let lockedURL = env.root.appendingPathComponent(locked)
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: lockedURL.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: lockedURL.path) }
+        var auditor = Auditor(ledger: env.ledger, now: { later })
+        auditor.fetchSize = 2
+        // Every file once, the unreadable one included, and the pass ends although it stays due.
+        let result = try await auditor.run(destination: "A", root: env.root)
+        #expect(result.checked == 6)
+        #expect(result.unreadable == [locked])
+    }
+
     @Test func newCopiesAreNotDueForThirtyDays() async throws {
         let env = try Env()
         try add(env, "a", Data(repeating: 1, count: 10))

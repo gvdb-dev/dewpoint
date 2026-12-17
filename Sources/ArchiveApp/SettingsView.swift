@@ -126,7 +126,7 @@ struct PhotosAccessRow: View {
             Label("Photos access is on.", systemImage: "checkmark.circle").foregroundStyle(.secondary)
         case .limited:
             VStack(alignment: .leading, spacing: 4) {
-                Text("Photos access is limited to some photos, so only those are copied. Allow full access in System Settings to copy them all.")
+                Text("Photos access is limited to some photos, so DewPoint doesn't copy Photos. Allow full access in System Settings.")
                     .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
                 openSettingsButton
             }

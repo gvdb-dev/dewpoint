@@ -298,10 +298,14 @@ public final class PhotosSource: ChangeTracking, AlbumListing {
         return options
     }
 
-    /// The app asks for access during setup, so anything short of access here is a problem.
-    private static func checkAccess() throws {
-        switch PHPhotoLibrary.authorizationStatus(for: .readWrite) {
-        case .authorized, .limited: return
+    /// The app asks for access during setup, so anything short of full access here is a
+    /// problem. Limited access is not enough: the photos it leaves out would be taken as
+    /// deleted.
+    static func checkAccess(_ status: PHAuthorizationStatus = PHPhotoLibrary.authorizationStatus(for: .readWrite))
+        throws {
+        switch status {
+        case .authorized: return
+        case .limited: throw SourceError.accessLimited("Photos")
         default: throw SourceError.accessDenied("Photos")
         }
     }

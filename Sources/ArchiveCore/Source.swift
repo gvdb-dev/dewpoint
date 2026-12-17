@@ -101,6 +101,9 @@ public protocol ByteSink: Sendable {
 
 public enum SourceError: Error, Equatable {
     case accessDenied(String)
+    /// Access to only some of it (Photos "limited"): not scanned, since what it can't see
+    /// would look deleted.
+    case accessLimited(String)
     case gone(String)
 }
 

@@ -1599,6 +1599,30 @@ private struct Rig {
         #expect(try ledger.problems(for: rig.destination.id).map(\.reason) == ["Couldn't give it a name in the archive."])
     }
 
+    @Test func limitedPhotosAccessNeedsAttentionAndRemovesNothing() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        rig.source.scanError.set(SourceError.accessLimited("Photos"))
+        await rig.engine.scanAll()
+        let limited = ArchiveStatus.needsAttention(
+            "Photos access is limited to some photos. Allow full access in System Settings.")
+        #expect(await rig.status() == limited)
+        #expect(try rig.ledger.stats(for: rig.destination.id).removedAtSource == 0)
+        #expect(try rig.ledger.stats(for: rig.destination.id).pending == 3)
+    }
+
+    @Test func limitedPhotosAccessDuringACopyListsNoItems() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        rig.source.beforeExport.set { _ in throw SourceError.accessLimited("Photos") }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .needsAttention(
+            "Photos access is limited to some photos. Allow full access in System Settings."))
+        #expect(try rig.ledger.problems(for: rig.destination.id).isEmpty)
+    }
+
     @Test func sourceAccessDeniedListsNoItems() async throws {
         let rig = try Rig(items: threeItems())
         defer { rig.cleanUp() }

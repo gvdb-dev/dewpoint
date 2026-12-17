@@ -316,6 +316,8 @@ public actor Engine {
             }
         } catch SourceError.accessDenied {
             sourceProblems[index] = Self.accessMessage(for: source)
+        } catch SourceError.accessLimited {
+            sourceProblems[index] = Self.limitedAccessMessage
         } catch SourceError.gone {
             // The source's folder isn't there: say so, rather than quietly copying nothing new.
             sourceProblems[index] = "\(StatusWords.scopeName(source.scope)) can't be found. Was it moved or renamed?"
@@ -905,6 +907,9 @@ public actor Engine {
             sourceProblems[index] = Self.accessMessage(for: source)
             // The source's own attention text covers every item, so none is listed.
             outcome = .skipped(nil)
+        } catch SourceError.accessLimited {
+            sourceProblems[index] = Self.limitedAccessMessage
+            outcome = .skipped(nil)
         } catch is SourceError {
             outcome = .skipped("Gone from the source before it could be copied.")
         } catch let error as SourceReadError {
@@ -1093,6 +1098,8 @@ public actor Engine {
         if case WriteError.io(let message) = error { text = message } else { text = error.localizedDescription }
         return String(text.prefix(80))
     }
+
+    static let limitedAccessMessage = "Photos access is limited to some photos. Allow full access in System Settings."
 
     private static func accessMessage(for source: any Source) -> String {
         if source.kinds.contains(.photo) || source.kinds.contains(.sharedPhoto) {

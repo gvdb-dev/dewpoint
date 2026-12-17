@@ -19,6 +19,14 @@ public enum WriteError: Error, Equatable {
     case cachingUnsupported
 }
 
+/// The source could not hand over the item's bytes (a file gone or unreadable, iCloud or
+/// Photos failing to download it). Not the destination's fault, so it never counts against it.
+public struct SourceReadError: Error, LocalizedError {
+    public let underlying: Error
+    public init(_ underlying: Error) { self.underlying = underlying }
+    public var errorDescription: String? { underlying.localizedDescription }
+}
+
 /// The only way files reach the destination. Content is written to a hidden temp file
 /// next to the target, hashed as it is written, then read back from the destination with
 /// caching off and hashed again. Only when both hashes match is the temp file renamed into
@@ -45,7 +53,9 @@ public struct SafeWriter: Sendable {
 
     /// Writes what `produce` hands the sink to `relativePath`. Throws `.sizeMismatch` if the
     /// source gave other than `expectedSize` bytes, and `.verifyFailed` if the destination
-    /// does not give back the bytes it was given.
+    /// does not give back the bytes it was given. An error `produce` throws for its own
+    /// reasons (not the sink's) comes back as `SourceReadError`, unless it is already a
+    /// `SourceError` or a cancellation.
     public func write(relativePath: String, expectedSize: Int64?,
                       produce: (ByteSink) async throws -> Void) async throws -> WriteResult {
         try await write(relativePath: relativePath, expectedSize: expectedSize, keepPrevious: true, produce: produce)
@@ -69,7 +79,15 @@ public struct SafeWriter: Sendable {
         do {
             let opened = try HashingFileSink(creating: temp)
             sink = opened
-            try await produce(opened)
+            do {
+                try await produce(opened)
+            } catch {
+                // A write to the destination that failed is the destination's error, whatever
+                // the source made of it.
+                if let written = opened.writeError { throw written }
+                if error is SourceError || error is CancellationError { throw error }
+                throw SourceReadError(error)
+            }
             let written = try opened.finish()
             if let expectedSize, expectedSize != written.size {
                 throw WriteError.sizeMismatch(expected: expectedSize, got: written.size)
@@ -199,11 +217,11 @@ public struct SafeWriter: Sendable {
 
     /// A vanished root wins over whatever error it caused, and so does a network error: a
     /// switched-off NAS stays listed as mounted, so its root still "exists" while writes time
-    /// out. File system errors become `.io`; anything else (such as the caller's own error
-    /// from `produce`) is passed through.
+    /// out. File system errors become `.io`; anything else (such as a `SourceReadError`) is
+    /// passed through.
     private func failure(_ error: Error) -> Error {
         if !rootExists() || Self.isNetworkLoss(error) { return WriteError.destinationGone }
-        if error is WriteError || error is CancellationError { return error }
+        if error is WriteError || error is CancellationError || error is SourceReadError { return error }
         return error is POSIXError || error is CocoaError ? WriteError.io(error.localizedDescription) : error
     }
 
@@ -213,7 +231,7 @@ public struct SafeWriter: Sendable {
 
     /// True if the error, or any error under it (NSUnderlyingErrorKey), is a POSIX network loss.
     static func isNetworkLoss(_ error: Error) -> Bool {
-        if error is WriteError || error is CancellationError { return false }
+        if error is WriteError || error is CancellationError || error is SourceReadError { return false }
         var current: NSError? = error as NSError
         var depth = 0
         while let nsError = current, depth < 16 {
@@ -282,6 +300,9 @@ final class HashingFileSink: ByteSink, @unchecked Sendable {
     private var size: Int64 = 0
     /// The first write error, thrown again by `finish` even if the source swallowed it.
     private var failed: Error?
+
+    /// The first error writing to the file, if there was one.
+    var writeError: Error? { lock.withLock { failed } }
 
     init(creating url: URL) throws {
         fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o644)

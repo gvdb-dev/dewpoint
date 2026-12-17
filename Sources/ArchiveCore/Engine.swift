@@ -14,7 +14,8 @@ public actor Engine {
     static let resumeMargin: Int64 = 5_000_000_000
     /// Files in the moving average used for the time estimate.
     static let rateWindow = 20
-    /// Write failures in a row (no success between) that stop a destination's run.
+    /// Write failures (or timed-out copies) in a row, with no success between, that stop a
+    /// destination's run. Failures on the source side don't count.
     static let failureLimit = 5
     /// Copies that read back wrong, in one run of a destination, that stop it.
     static let verifyFailureLimit = 3
@@ -770,6 +771,11 @@ public actor Engine {
                     }
                     skipped.insert(ItemKey(item))
                     recordProblem(item, at: destination.id, "Timed out while copying.")
+                    // A NAS that answers the probe but never takes a write must not be tried for ever.
+                    failuresInARow += 1
+                    if failuresInARow >= Self.failureLimit {
+                        return .needsAttention("Copying to \(destination.name) keeps timing out. It answers, but doesn't take files.")
+                    }
                 }
             }
         }
@@ -848,6 +854,9 @@ public actor Engine {
             outcome = .skipped(nil)
         } catch is SourceError {
             outcome = .skipped("Gone from the source before it could be copied.")
+        } catch let error as SourceReadError {
+            // The source's fault, not the destination's: listed, but not counted against it.
+            outcome = .skipped("Couldn't read it from \(StatusWords.scopeName(source.scope)): \(Self.shortReason(error.underlying))")
         } catch WriteError.sizeMismatch {
             outcome = .skipped("Changed at the source while it was being copied.")
         } catch WriteError.verifyFailed {

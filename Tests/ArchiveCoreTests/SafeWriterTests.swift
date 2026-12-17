@@ -43,14 +43,46 @@ private struct Boom: Error {}
     @Test func failedProduceLeavesNoRealFile() async throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        await #expect(throws: Boom.self) {
-            try await SafeWriter(root: root).write(relativePath: "d/a.jpg", expectedSize: nil) { sink in
+        do {
+            _ = try await SafeWriter(root: root).write(relativePath: "d/a.jpg", expectedSize: nil) { sink in
                 try sink.write(Data([1, 2]))
                 throw Boom()
             }
+            Issue.record("expected a throw")
+        } catch let error as SourceReadError {
+            #expect(error.underlying is Boom)
         }
         #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("d/a.jpg").path))
         #expect(partials(in: root).isEmpty)
+    }
+
+    @Test func sourceNetworkErrorIsASourceReadError() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        // iCloud timing out while it downloads the file: the destination is fine.
+        let nested = NSError(domain: NSCocoaErrorDomain, code: 512, userInfo: [
+            NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))])
+        do {
+            _ = try await SafeWriter(root: root).write(relativePath: "a.txt", expectedSize: nil) { _ in throw nested }
+            Issue.record("expected a throw")
+        } catch let error as SourceReadError {
+            #expect((error.underlying as NSError).code == 512)
+        }
+    }
+
+    @Test func sourceErrorsAndCancellationPassThrough() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        await #expect(throws: SourceError.gone("x")) {
+            try await SafeWriter(root: root).write(relativePath: "a.txt", expectedSize: nil) { _ in
+                throw SourceError.gone("x")
+            }
+        }
+        await #expect(throws: CancellationError.self) {
+            try await SafeWriter(root: root).write(relativePath: "a.txt", expectedSize: nil) { _ in
+                throw CancellationError()
+            }
+        }
     }
 
     @Test func wrongSizeIsRejected() async throws {
@@ -128,8 +160,10 @@ private struct Boom: Error {}
             // What a write to a switched-off NAS throws: Cocoa 512 wrapping the POSIX error.
             let nested = NSError(domain: NSCocoaErrorDomain, code: 512, userInfo: [
                 NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(code))])
+            var writer = SafeWriter(root: root)
+            writer.beforeReadBack = { _ in throw nested }
             await #expect(throws: WriteError.destinationGone) {
-                try await SafeWriter(root: root).write(relativePath: "a.txt", expectedSize: nil) { _ in throw nested }
+                try await writer.write(relativePath: "a.txt", expectedSize: nil, produce: write("abc"))
             }
         }
         #expect(FileManager.default.fileExists(atPath: root.path))

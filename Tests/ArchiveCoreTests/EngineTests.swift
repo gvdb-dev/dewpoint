@@ -19,6 +19,24 @@ private func threeItems() -> [SourceItem] {
 
 private func path(_ item: SourceItem) -> String { Paths.relativePath(for: item, folderName: nil) }
 
+/// Makes the destination fail the write of each item whose id `fails` says, after the
+/// source has handed it over (as a full NAS or a dropped share does).
+private func failWrites(_ engine: Engine, _ fails: @escaping @Sendable (String) -> Error?) async {
+    await engine.setBeforeReadBack { url in
+        // Temp files are named ".partial-<uuid>-<id>.jpg".
+        let name = url.lastPathComponent
+        guard let dash = name.lastIndex(of: "-"), name.hasSuffix(".jpg") else { return }
+        let id = String(name[name.index(after: dash)...].dropLast(".jpg".count))
+        if let error = fails(id) { throw error }
+    }
+}
+
+/// What a write to a NAS that has stopped answering throws.
+private func timedOut() -> Error {
+    NSError(domain: NSCocoaErrorDomain, code: 512, userInfo: [
+        NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))])
+}
+
 /// Makes every later insert into the ledger's copies table fail, through a second connection.
 private func breakCopiesTable(at file: URL) throws {
     var db: OpaquePointer?
@@ -206,11 +224,10 @@ private struct Rig {
         defer { rig.cleanUp() }
         let resolver = rig.resolver
         // The NAS is switched off: the share still looks mounted, writes time out, the probe fails.
-        rig.source.beforeExport.set { item in
-            guard item.id == "b" else { return }
+        await failWrites(rig.engine) { id in
+            guard id == "b" else { return nil }
             resolver.result.set(.failure(.away))
-            throw NSError(domain: NSCocoaErrorDomain, code: 512, userInfo: [
-                NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))])
+            return timedOut()
         }
         await rig.engine.scanAll()
         await rig.engine.runOnce(full: false)
@@ -534,7 +551,7 @@ private struct Rig {
         let items = (1...7).map { item("i\($0)", daysOld: $0) }
         let rig = try Rig(items: items)
         defer { rig.cleanUp() }
-        rig.source.beforeExport.set { _ in throw CocoaError(.fileWriteOutOfSpace) }
+        await failWrites(rig.engine) { _ in POSIXError(.ENOSPC) }
         await rig.engine.scanAll()
         await rig.engine.runOnce(full: false)
         #expect(rig.source.exported.get() == ["i1", "i2", "i3", "i4", "i5"])
@@ -547,18 +564,47 @@ private struct Rig {
         let reason = text.dropFirst("Copying to Synology keeps failing: ".count).dropLast(". Is it full?".count)
         #expect(!reason.isEmpty && reason.count <= 80)
 
-        rig.source.beforeExport.set(nil)
+        await rig.engine.setBeforeReadBack(nil)
         await rig.engine.runOnce(full: false)
         #expect(await rig.status() == .caughtUp(lastCopy: t0))
+    }
+
+    @Test func sourceFailuresDontStopTheRun() async throws {
+        let items = (1...7).map { item("i\($0)", daysOld: $0) }
+        let rig = try Rig(items: items)
+        defer { rig.cleanUp() }
+        // The five newest can't be read at the source (gone, or iCloud not handing them over).
+        rig.source.beforeExport.set { item in
+            if ["i1", "i2", "i3", "i4", "i5"].contains(item.id) { throw CocoaError(.fileReadNoSuchFile) }
+        }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(rig.source.exported.get() == items.map(\.id))
+        #expect(rig.exists(path(items[5])) && rig.exists(path(items[6])))
+        if case .needsAttention(let text) = await rig.status() { Issue.record("unexpected attention: \(text)") }
+        let reasons = try rig.ledger.problems(for: rig.destination.id).map(\.reason)
+        #expect(reasons.count == 5)
+        #expect(reasons.allSatisfy { $0.hasPrefix("Couldn't read it from Photos: ") })
+    }
+
+    @Test func timedOutCopiesNeedAttention() async throws {
+        // The NAS answers the probe but never takes a write.
+        let items = (1...7).map { item("i\($0)", daysOld: $0) }
+        let rig = try Rig(items: items)
+        defer { rig.cleanUp() }
+        await failWrites(rig.engine) { _ in timedOut() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(rig.source.exported.get() == ["i1", "i2", "i3", "i4", "i5"])
+        #expect(await rig.status() == .needsAttention(
+            "Copying to Synology keeps timing out. It answers, but doesn't take files."))
     }
 
     @Test func aSuccessResetsTheFailureCount() async throws {
         let items = (1...8).map { item("i\($0)", daysOld: $0) }
         let rig = try Rig(items: items)
         defer { rig.cleanUp() }
-        rig.source.beforeExport.set { item in
-            if item.id != "i5" { throw CocoaError(.fileWriteOutOfSpace) }
-        }
+        await failWrites(rig.engine) { id in id == "i5" ? nil : POSIXError(.ENOSPC) }
         await rig.engine.scanAll()
         await rig.engine.runOnce(full: false)
         #expect(rig.source.exported.get().count == 8)
@@ -633,11 +679,10 @@ private struct Rig {
         let items = (1...6).map { item("i\($0)", daysOld: $0) }
         let rig = try Rig(items: items)
         defer { rig.cleanUp() }
-        rig.source.beforeExport.set { item in
-            if ["i1", "i2", "i3", "i4"].contains(item.id) { throw CocoaError(.fileWriteOutOfSpace) }
-        }
         await rig.engine.setBeforeReadBack { url in
-            if url.lastPathComponent.hasSuffix("-i5.jpg") { try flipFirstByte(url) }
+            let name = url.lastPathComponent
+            if ["i1", "i2", "i3", "i4"].contains(where: { name.hasSuffix("-\($0).jpg") }) { throw POSIXError(.ENOSPC) }
+            if name.hasSuffix("-i5.jpg") { try flipFirstByte(url) }
         }
         await rig.engine.scanAll()
         await rig.engine.runOnce(full: false)
@@ -951,10 +996,10 @@ private struct Rig {
         defer { rig.cleanUp() }
         rig.source.beforeExport.set { item in
             if item.id == "b" { throw SourceError.gone(item.id) }
-            if item.id == "c" { throw CocoaError(.fileWriteOutOfSpace) }
         }
         await rig.engine.setBeforeReadBack { url in
             if url.lastPathComponent.hasSuffix("-a.jpg") { try flipFirstByte(url) }
+            if url.lastPathComponent.hasSuffix("-c.jpg") { throw POSIXError(.ENOSPC) }
         }
         await rig.engine.scanAll()
         await rig.engine.runOnce(full: false)
@@ -962,7 +1007,7 @@ private struct Rig {
         #expect(reasons == [
             "a.jpg": "Didn't match after writing to Synology.",
             "b.jpg": "Gone from the source before it could be copied.",
-            "c.jpg": String(CocoaError(.fileWriteOutOfSpace).localizedDescription.prefix(80)),
+            "c.jpg": String(POSIXError(.ENOSPC).localizedDescription.prefix(80)),
         ])
         #expect(try rig.ledger.problems(for: rig.destination.id).allSatisfy { $0.scope == "photos" && $0.when == t0 })
         #expect(await rig.engine.reports[rig.destination.id]?.problemCount == 3)
@@ -986,10 +1031,9 @@ private struct Rig {
 
         await rig.engine.setTurnOffCaching(nil)
         let resolver = rig.resolver
-        rig.source.beforeExport.set { item in
+        await failWrites(rig.engine) { _ in
             resolver.result.set(.failure(.away))
-            throw NSError(domain: NSCocoaErrorDomain, code: 512, userInfo: [
-                NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))])
+            return timedOut()
         }
         await rig.engine.runOnce(full: false)
         #expect(await rig.status() == .waiting(lastSeen: t0))

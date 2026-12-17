@@ -1,0 +1,277 @@
+import Foundation
+import SQLite3
+
+/// Identifies one destination (a UUID string, set when a destination is added).
+public typealias DestinationID = String
+
+public struct LedgerStats: Equatable, Sendable {
+    public var copied: Int
+    public var pending: Int
+    public var pendingBytes: Int64
+    public var removedAtSource: Int
+
+    public init(copied: Int, pending: Int, pendingBytes: Int64, removedAtSource: Int) {
+        self.copied = copied
+        self.pending = pending
+        self.pendingBytes = pendingBytes
+        self.removedAtSource = removedAtSource
+    }
+}
+
+public enum LedgerError: Error, Equatable {
+    case sqlite(code: Int32, message: String)
+}
+
+private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+/// The list, kept on the Mac, of what has been copied to which destination, so a run can
+/// resume without rescanning a NAS that is often switched off. Items removed at the source
+/// are marked, never forgotten. All access goes through one serial queue.
+public final class Ledger: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "dewpoint.ledger")
+    private var db: OpaquePointer?
+
+    /// Pass a file URL, or a URL whose last component is `:memory:` for a throwaway ledger.
+    public init(url: URL) throws {
+        let location = url.lastPathComponent == ":memory:" ? ":memory:" : url.path
+        var handle: OpaquePointer?
+        let rc = sqlite3_open_v2(location, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil)
+        guard rc == SQLITE_OK, let handle else {
+            let message = handle.map { String(cString: sqlite3_errmsg($0)) } ?? "open failed"
+            sqlite3_close(handle)
+            throw LedgerError.sqlite(code: rc, message: message)
+        }
+        db = handle
+        do {
+            try exec("PRAGMA journal_mode = WAL")
+            try exec("PRAGMA synchronous = NORMAL")
+            try exec("""
+                CREATE TABLE IF NOT EXISTS items(
+                    id TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, grp TEXT,
+                    date REAL NOT NULL, size INTEGER NOT NULL, fingerprint TEXT NOT NULL,
+                    last_seen REAL NOT NULL, removed_at REAL,
+                    PRIMARY KEY(id, kind));
+                CREATE TABLE IF NOT EXISTS copies(
+                    item_id TEXT NOT NULL, kind TEXT NOT NULL, destination TEXT NOT NULL,
+                    fingerprint TEXT, path TEXT NOT NULL, sha256 TEXT NOT NULL,
+                    copied_at REAL NOT NULL, audited_at REAL, audit_ok INTEGER,
+                    PRIMARY KEY(item_id, kind, destination));
+                CREATE INDEX IF NOT EXISTS copies_path ON copies(destination, path);
+                CREATE TABLE IF NOT EXISTS paths(
+                    item_id TEXT NOT NULL, kind TEXT NOT NULL, path TEXT NOT NULL,
+                    PRIMARY KEY(item_id, kind));
+                CREATE INDEX IF NOT EXISTS paths_path ON paths(path);
+                """)
+        } catch {
+            sqlite3_close(handle)
+            db = nil
+            throw error
+        }
+    }
+
+    deinit { sqlite3_close(db) }
+
+    // MARK: Scanning
+
+    /// Upserts the scanned items. Items of the given kinds that are not in the scan are
+    /// marked removed at the source; an item that reappears stops being removed.
+    public func recordScan(_ items: [SourceItem], kinds: Set<ItemKind>, at date: Date) throws {
+        try queue.sync {
+            try exec("BEGIN IMMEDIATE")
+            do {
+                for item in items {
+                    try run("""
+                        INSERT INTO items(id, kind, name, grp, date, size, fingerprint, last_seen, removed_at)
+                        VALUES(?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                        ON CONFLICT(id, kind) DO UPDATE SET name = excluded.name, grp = excluded.grp,
+                            date = excluded.date, size = excluded.size, fingerprint = excluded.fingerprint,
+                            last_seen = excluded.last_seen, removed_at = NULL
+                        """, [.text(item.id), .text(item.kind.rawValue), .text(item.name),
+                              item.group.map(Bind.text) ?? .null, .real(item.date.timeIntervalSince1970),
+                              .int(item.size), .text(item.fingerprint), .real(date.timeIntervalSince1970)])
+                }
+                for kind in kinds {
+                    try run("""
+                        UPDATE items SET removed_at = ?
+                        WHERE kind = ? AND last_seen < ? AND removed_at IS NULL
+                        """, [.real(date.timeIntervalSince1970), .text(kind.rawValue), .real(date.timeIntervalSince1970)])
+                }
+                try exec("COMMIT")
+            } catch {
+                try? exec("ROLLBACK")
+                throw error
+            }
+        }
+    }
+
+    // MARK: Copying
+
+    /// Not removed at the source, and either never copied to this destination or copied
+    /// with a different fingerprint. Newest first.
+    public func pending(for destination: DestinationID, limit: Int) throws -> [SourceItem] {
+        try queue.sync {
+            try query("""
+                SELECT i.id, i.kind, i.name, i.grp, i.date, i.size, i.fingerprint
+                FROM items i LEFT JOIN copies c
+                  ON c.item_id = i.id AND c.kind = i.kind AND c.destination = ?
+                WHERE i.removed_at IS NULL AND (c.fingerprint IS NULL OR c.fingerprint != i.fingerprint)
+                ORDER BY i.date DESC, i.id
+                LIMIT ?
+                """, [.text(destination), .int(Int64(limit))]) { row in
+                SourceItem(id: row.text(0), kind: ItemKind(rawValue: row.text(1)) ?? .photo,
+                           name: row.text(2), group: row.optionalText(3),
+                           date: Date(timeIntervalSince1970: row.real(4)), size: row.int(5),
+                           fingerprint: row.text(6))
+            }
+        }
+    }
+
+    public func markCopied(_ item: SourceItem, to destination: DestinationID,
+                           result: WriteResult, at date: Date) throws {
+        try queue.sync {
+            try run("""
+                INSERT INTO copies(item_id, kind, destination, fingerprint, path, sha256, copied_at, audited_at, audit_ok)
+                VALUES(?, ?, ?, ?, ?, ?, ?, NULL, NULL)
+                ON CONFLICT(item_id, kind, destination) DO UPDATE SET fingerprint = excluded.fingerprint,
+                    path = excluded.path, sha256 = excluded.sha256, copied_at = excluded.copied_at,
+                    audited_at = NULL, audit_ok = NULL
+                """, [.text(item.id), .text(item.kind.rawValue), .text(destination), .text(item.fingerprint),
+                      .text(result.relativePath), .text(result.sha256), .real(date.timeIntervalSince1970)])
+        }
+    }
+
+    // MARK: Paths
+
+    public func assignedPath(for itemID: String, kind: ItemKind) throws -> String? {
+        try queue.sync {
+            try query("SELECT path FROM paths WHERE item_id = ? AND kind = ?",
+                      [.text(itemID), .text(kind.rawValue)]) { $0.text(0) }.first
+        }
+    }
+
+    /// Assigned paths whose parent directory is exactly `directory`.
+    public func takenPaths(inDirectory directory: String) throws -> Set<String> {
+        try queue.sync {
+            let prefix = directory.isEmpty ? "" : directory + "/"
+            let all = try query("SELECT path FROM paths WHERE substr(path, 1, ?) = ?",
+                                [.int(Int64(prefix.count)), .text(prefix)]) { $0.text(0) }
+            return Set(all.filter { !$0.dropFirst(prefix.count).contains("/") })
+        }
+    }
+
+    public func assignPath(_ path: String, to itemID: String, kind: ItemKind) throws {
+        try queue.sync {
+            try run("""
+                INSERT INTO paths(item_id, kind, path) VALUES(?, ?, ?)
+                ON CONFLICT(item_id, kind) DO UPDATE SET path = excluded.path
+                """, [.text(itemID), .text(kind.rawValue), .text(path)])
+        }
+    }
+
+    // MARK: Auditing
+
+    /// Copies that are believed good, never-audited first, then oldest audit first.
+    public func auditCandidates(for destination: DestinationID, limit: Int) throws -> [(relativePath: String, sha256: String)] {
+        try queue.sync {
+            try query("""
+                SELECT path, sha256 FROM copies
+                WHERE destination = ? AND fingerprint IS NOT NULL
+                ORDER BY audited_at IS NOT NULL, audited_at, copied_at, path
+                LIMIT ?
+                """, [.text(destination), .int(Int64(limit))]) { (relativePath: $0.text(0), sha256: $0.text(1)) }
+        }
+    }
+
+    /// A failed audit clears the copied fingerprint, so the item is pending again for
+    /// this destination and the next run copies it afresh.
+    public func markAudited(relativePath: String, for destination: DestinationID, ok: Bool, at date: Date) throws {
+        try queue.sync {
+            try run("""
+                UPDATE copies SET audited_at = ?, audit_ok = ?,
+                    fingerprint = CASE WHEN ? THEN fingerprint ELSE NULL END
+                WHERE destination = ? AND path = ?
+                """, [.real(date.timeIntervalSince1970), .int(ok ? 1 : 0), .int(ok ? 1 : 0),
+                      .text(destination), .text(relativePath)])
+        }
+    }
+
+    // MARK: Stats
+
+    public func stats(for destination: DestinationID) throws -> LedgerStats {
+        try queue.sync {
+            let copied = try query("""
+                SELECT COUNT(*) FROM copies c JOIN items i
+                  ON c.item_id = i.id AND c.kind = i.kind
+                WHERE c.destination = ? AND c.fingerprint = i.fingerprint
+                """, [.text(destination)]) { $0.int(0) }.first ?? 0
+            let pending = try query("""
+                SELECT COUNT(*), COALESCE(SUM(i.size), 0)
+                FROM items i LEFT JOIN copies c
+                  ON c.item_id = i.id AND c.kind = i.kind AND c.destination = ?
+                WHERE i.removed_at IS NULL AND (c.fingerprint IS NULL OR c.fingerprint != i.fingerprint)
+                """, [.text(destination)]) { ($0.int(0), $0.int(1)) }.first ?? (0, 0)
+            let removed = try query("SELECT COUNT(*) FROM items WHERE removed_at IS NOT NULL", []) { $0.int(0) }.first ?? 0
+            return LedgerStats(copied: Int(copied), pending: Int(pending.0),
+                               pendingBytes: pending.1, removedAtSource: Int(removed))
+        }
+    }
+
+    // MARK: SQLite plumbing (call only on the queue, or during init)
+
+    private enum Bind {
+        case text(String), int(Int64), real(Double), null
+    }
+
+    private struct Row {
+        let stmt: OpaquePointer
+        func text(_ i: Int32) -> String { optionalText(i) ?? "" }
+        func optionalText(_ i: Int32) -> String? {
+            sqlite3_column_text(stmt, i).map { String(cString: $0) }
+        }
+        func int(_ i: Int32) -> Int64 { sqlite3_column_int64(stmt, i) }
+        func real(_ i: Int32) -> Double { sqlite3_column_double(stmt, i) }
+    }
+
+    private func failure() -> LedgerError {
+        .sqlite(code: sqlite3_errcode(db), message: String(cString: sqlite3_errmsg(db)))
+    }
+
+    private func exec(_ sql: String) throws {
+        guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw failure() }
+    }
+
+    private func prepare(_ sql: String, _ binds: [Bind]) throws -> OpaquePointer {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { throw failure() }
+        for (index, bind) in binds.enumerated() {
+            let i = Int32(index + 1)
+            let rc: Int32
+            switch bind {
+            case .text(let s): rc = sqlite3_bind_text(stmt, i, s, -1, transient)
+            case .int(let n): rc = sqlite3_bind_int64(stmt, i, n)
+            case .real(let d): rc = sqlite3_bind_double(stmt, i, d)
+            case .null: rc = sqlite3_bind_null(stmt, i)
+            }
+            guard rc == SQLITE_OK else { sqlite3_finalize(stmt); throw failure() }
+        }
+        return stmt
+    }
+
+    private func run(_ sql: String, _ binds: [Bind]) throws {
+        let stmt = try prepare(sql, binds)
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw failure() }
+    }
+
+    private func query<T>(_ sql: String, _ binds: [Bind], _ map: (Row) -> T) throws -> [T] {
+        let stmt = try prepare(sql, binds)
+        defer { sqlite3_finalize(stmt) }
+        var out: [T] = []
+        while true {
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_ROW { out.append(map(Row(stmt: stmt))) }
+            else if rc == SQLITE_DONE { return out }
+            else { throw failure() }
+        }
+    }
+}

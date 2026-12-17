@@ -64,13 +64,32 @@ import Testing
     }
 
     @Test func reachedMeansTheRunGotThere() {
-        #expect(DisplayRules.reached(caughtUp))
-        #expect(DisplayRules.reached(.copying(remaining: 1, eta: nil)))
-        #expect(DisplayRules.reached(.pausedLowDisk(free: 1)))
-        #expect(!DisplayRules.reached(.waiting(lastSeen: nil)))
-        #expect(!DisplayRules.reached(.checking))
-        #expect(!DisplayRules.reached(attention))
-        #expect(!DisplayRules.reached(nil))
+        let started = now.addingTimeInterval(-300)
+        #expect(DisplayRules.reached(lastSeen: now, runStarted: started))
+        #expect(DisplayRules.reached(lastSeen: started, runStarted: started))
+        // Seen only before this run: it didn't get there this time.
+        #expect(!DisplayRules.reached(lastSeen: started.addingTimeInterval(-1), runStarted: started))
+        #expect(!DisplayRules.reached(lastSeen: nil, runStarted: started))
+    }
+
+    @Test func reachedEvenUnderASourceProblem() async throws {
+        // The engine shows a source's attention over the destination, yet it got there.
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("reached-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let ledger = try Ledger(url: URL(fileURLWithPath: ":memory:"))
+        let source = FakeSource(items: [])
+        source.scanError.set(SourceError.accessDenied("Photos"))
+        let destination = Destination(id: "D", name: "Synology", bookmark: Data())
+        let engine = Engine(ledger: ledger, sources: [source], destinations: [destination],
+                            resolver: ClosureResolver { .success(root) }, disk: FakeDisk(1 << 40), now: { [now] in now })
+        let started = now.addingTimeInterval(-1)
+        await engine.scanAll()
+        await engine.runOnce(full: false)
+        guard case .needsAttention = await engine.statuses["D"] else {
+            Issue.record("expected the source's attention"); return
+        }
+        #expect(DisplayRules.reached(lastSeen: await engine.lastSeen["D"], runStarted: started))
     }
 
     // MARK: When to look
@@ -88,6 +107,18 @@ import Testing
         #expect(!DisplayRules.checkDue(presence: .present, lastCheck: now.addingTimeInterval(-60), now: now))
         #expect(!DisplayRules.checkDue(presence: .present, lastCheck: now.addingTimeInterval(-540), now: now))
         #expect(DisplayRules.checkDue(presence: .present, lastCheck: now.addingTimeInterval(-600), now: now))
+    }
+
+    @Test func aSlowAwayCheckDoesNotSkipTheNextTick() {
+        // A check of a NAS that is off starts at t and times out at t + 10 s. It is stamped
+        // with its start, so the minute tick at t + 60 s checks again (not at t + 120 s).
+        let started = now
+        let tick = started.addingTimeInterval(60)
+        #expect(DisplayRules.checkDue(presence: .away, lastCheck: started, now: tick))
+        // Stamping the end would have skipped it.
+        #expect(!DisplayRules.checkDue(presence: .away, lastCheck: started.addingTimeInterval(10), now: tick))
+        // Even with the tick a little early.
+        #expect(DisplayRules.checkDue(presence: .away, lastCheck: started, now: started.addingTimeInterval(58)))
     }
 
     @Test func unknownIsLookedForAtOnce() {
@@ -137,6 +168,14 @@ import Testing
         let unknown: [DestinationID: ArchiveStatus?] = ["A": nil]
         #expect(notices.update(unknown, destinations: ["A"]).isEmpty)
         #expect(notices.update([:], destinations: ["A"]).isEmpty)
+        #expect(notices.update(["A": stale], destinations: ["A"]).isEmpty)
+    }
+
+    @Test func checkingForgetsNothing() {
+        // A rebuild or scan shows "checking" between two showings of the same problem.
+        var notices = AttentionNotices()
+        #expect(notices.update(["A": stale], destinations: ["A"]) == [stale.text])
+        #expect(notices.update(["A": .checking], destinations: ["A"]).isEmpty)
         #expect(notices.update(["A": stale], destinations: ["A"]).isEmpty)
     }
 

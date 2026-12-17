@@ -70,7 +70,9 @@ public enum DisplayRules {
         }
     }
 
-    /// Whether to look for a destination now.
+    /// Whether to look for a destination now. `lastCheck` is when the last check started: a
+    /// check of a NAS that is off can take the whole 10 s timeout, and stamping its end would
+    /// push the next one a whole tick later.
     public static func checkDue(presence: Presence?, lastCheck: Date?, now: Date) -> Bool {
         guard let lastCheck, presence != nil else { return true }
         let interval = presence == .present ? presentCheckInterval : awayCheckInterval
@@ -87,12 +89,12 @@ public enum DisplayRules {
         return anyPresent && schedule.isDue(lastRun: lastRun, now: now, calendar: calendar)
     }
 
-    /// When a run that just ended counts as having checked a destination: it reached it.
-    public static func reached(_ status: ArchiveStatus?) -> Bool {
-        switch status {
-        case .caughtUp, .copying, .pausedLowDisk: return true
-        case .checking, .waiting, .needsAttention, nil: return false
-        }
+    /// Whether a run that started at `runStarted` reached a destination (the engine found it
+    /// there and got past resolving it), whatever it shows now: a source's attention laid
+    /// over its status doesn't mean the destination wasn't checked.
+    public static func reached(lastSeen: Date?, runStarted: Date) -> Bool {
+        guard let lastSeen else { return false }
+        return lastSeen >= runStarted
     }
 }
 
@@ -104,13 +106,14 @@ public struct AttentionNotices: Equatable, Sendable {
 
     public init() {}
 
-    /// Takes the statuses shown now (nil: not known yet, which forgets nothing) and the ids
+    /// Takes the statuses shown now (nil or `.checking`: not known yet, which forgets nothing) and the ids
     /// of every destination still set up; returns the texts to notify.
     public mutating func update(_ shown: [DestinationID: ArchiveStatus?], destinations: Set<DestinationID>) -> [String] {
         notified = notified.filter { destinations.contains(Self.id(of: $0)) }
         var post: [String] = []
         for (id, status) in shown.sorted(by: { $0.key < $1.key }) {
-            guard let status else { continue }
+            // Not known yet (a new engine, or a scan going): forgets nothing.
+            guard let status, status != .checking else { continue }
             let mine = notified.filter { Self.id(of: $0) == id }
             if case .needsAttention(let text) = status {
                 let key = Self.key(id, text)

@@ -42,7 +42,9 @@ public enum FolderRules {
         return Array(first.prefix(shorter)) == Array(second.prefix(shorter))
     }
 
-    private static func components(_ path: String) -> [String] {
-        (path as NSString).standardizingPath.split(separator: "/").map { $0.lowercased() }
+    /// Text only: `standardizingPath` can look at the disk (it resolves symlinks for "..").
+    /// Stored paths were resolved when picked, so they hold no "." or "..".
+    static func components(_ path: String) -> [String] {
+        path.split(separator: "/").filter { $0 != "." }.map { $0.lowercased() }
     }
 }

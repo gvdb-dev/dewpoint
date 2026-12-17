@@ -174,6 +174,13 @@ import Testing
         #expect(FolderRules.overlap(URL(fileURLWithPath: stored + "/Sub"), storedPath: stored) { $0.path })
     }
 
+    @Test func componentsAreTextOnly() {
+        #expect(FolderRules.components("/Volumes/Media//Archive/") == ["volumes", "media", "archive"])
+        #expect(FolderRules.components("/Volumes/./Media") == ["volumes", "media"])
+        // ".." is left as text, never looked up on disk.
+        #expect(FolderRules.components("/Volumes/Gone/../Media") == ["volumes", "gone", "..", "media"])
+    }
+
     @Test func storedPathResolvesSymlinks() throws {
         let base = FileManager.default.temporaryDirectory.appendingPathComponent("link-\(UUID().uuidString)")
         let real = base.appendingPathComponent("real")

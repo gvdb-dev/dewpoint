@@ -223,6 +223,8 @@ final class AppModel {
         // Asked again each time: a stop that reached the engine before its run began is reset.
         if stopWanted { await engine.stop() }
         await refresh(from: engine)
+        // So the icon shows a new problem during the run, not only after it.
+        await refreshActiveProblems()
     }
 
     private func refresh(from engine: Engine) async {
@@ -262,7 +264,9 @@ final class AppModel {
             settings.lastSeen[id] = seen
         }
         let finished = Date()
-        for destination in activeDestinations where completed && DisplayRules.reached(statuses[destination.id]) {
+        let engineSeen = await engine.lastSeen
+        for destination in activeDestinations
+        where completed && DisplayRules.reached(lastSeen: engineSeen[destination.id], runStarted: started) {
             settings.lastChecked[destination.id] = finished
         }
         save()
@@ -320,6 +324,8 @@ final class AppModel {
             guard forceRun || DisplayRules.checkDue(presence: presence[id], lastCheck: lastChecks[id], now: Date()) else {
                 continue
             }
+            // Stamped when the check starts (see `DisplayRules.checkDue`).
+            let checkStarted = Date()
             let found: Presence
             switch await resolver.resolve(destination) {
             case .success:
@@ -330,7 +336,7 @@ final class AppModel {
             case .failure(let problem):
                 found = .problem(problem)
             }
-            lastChecks[id] = Date()
+            lastChecks[id] = checkStarted
             let before = presence[id]
             if before != found { log.write("\(destination.name): \(Self.describe(found))") }
             if found == .present, before != .present { appeared = true }

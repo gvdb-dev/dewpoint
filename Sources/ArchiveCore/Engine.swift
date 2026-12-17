@@ -142,7 +142,8 @@ public actor Engine {
                 if stopRequested { break }
                 let status = await run(destination, full: full)
                 publish(status, for: destination.id)
-                if case .waiting = status { continue }
+                // Only once caught up, so lists change when albums do, not with every run of a long copy.
+                guard case .caughtUp = status, !stopRequested else { continue }
                 if albums == nil { albums = await albumFiles() }
                 if let albums, !albums.isEmpty { await writeAlbumLists(albums, to: destination) }
             }
@@ -171,7 +172,7 @@ public actor Engine {
         return files
     }
 
-    /// Writes `Albums/<album>.txt` at a destination that is present: the archive paths of
+    /// Writes `Albums/<album>.txt` at a destination that is present and caught up: the archive paths of
     /// the album's items that have one, sorted, one per line. An album with none yet is
     /// left out. Unchanged lists are left as
     /// they are; changed ones keep their old version, as any file does.

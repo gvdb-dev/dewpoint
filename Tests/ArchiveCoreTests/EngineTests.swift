@@ -28,12 +28,13 @@ private func breakCopiesTable(at file: URL) throws {
     guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw POSIXError(.EIO) }
 }
 
-/// A source with albums, copying through a `FakeSource`.
+/// A source with albums, copying through a `FakeSource`. Its scope is "albums", so it
+/// does not share one with the rig's own source; `albumItems()` are in that scope.
 private final class FakeAlbumSource: Source, AlbumListing, @unchecked Sendable {
     let inner: FakeSource
     let lists: Locked<[String: [String]]>
     init(items: [SourceItem], lists: [String: [String]]) {
-        inner = FakeSource(items: items)
+        inner = FakeSource(scope: "albums", items: items)
         self.lists = Locked(lists)
     }
     var kinds: Set<ItemKind> { inner.kinds }
@@ -43,6 +44,11 @@ private final class FakeAlbumSource: Source, AlbumListing, @unchecked Sendable {
     func export(_ item: SourceItem, to url: URL) async throws { try await inner.export(item, to: url) }
     func release(_ item: SourceItem) async { await inner.release(item) }
     func albumLists() async -> [String: [String]] { lists.get() }
+}
+
+/// `threeItems()` in the "albums" scope.
+private func albumItems() -> [SourceItem] {
+    threeItems().map { var item = $0; item.scope = "albums"; return item }
 }
 
 private struct Rig {
@@ -635,7 +641,7 @@ private struct Rig {
         #expect(await rig.status() == .caughtUp(lastCopy: t0))
     }
     @Test func albumListsAreWritten() async throws {
-        let photos = FakeAlbumSource(items: threeItems(), lists: [
+        let photos = FakeAlbumSource(items: albumItems(), lists: [
             "Trip": ["c", "a", "notCopied"],
             "trip": ["b"],
             "Plans: 2027": ["a"],
@@ -645,6 +651,7 @@ private struct Rig {
         defer { rig.cleanUp() }
         await rig.engine.scanAll()
         await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
         func read(_ path: String) throws -> String {
             try String(contentsOf: rig.root.appendingPathComponent(path), encoding: .utf8)
         }
@@ -661,7 +668,7 @@ private struct Rig {
     }
 
     @Test func albumListsWaitForTheDestination() async throws {
-        let photos = FakeAlbumSource(items: threeItems(), lists: ["Trip": ["a"]])
+        let photos = FakeAlbumSource(items: albumItems(), lists: ["Trip": ["a"]])
         let rig = try Rig(items: [], sources: [photos])
         defer { rig.cleanUp() }
         await rig.engine.scanAll()
@@ -670,5 +677,24 @@ private struct Rig {
         rig.resolver.result.set(.failure(.away))
         await rig.engine.runOnce(full: false)
         #expect(!rig.exists("Albums"))
+    }
+
+    @Test func albumListsWaitUntilCaughtUp() async throws {
+        let photos = FakeAlbumSource(items: albumItems(), lists: ["Trip": ["a", "b"]])
+        photos.inner.beforeExport.set { item in
+            if item.id == "b" { throw SourceError.gone(item.id) }
+        }
+        let rig = try Rig(items: [], sources: [photos])
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(rig.exists(path(item("a", daysOld: 1))))
+        #expect(await rig.status() == .copying(remaining: 1, eta: nil))
+        #expect(!rig.exists("Albums"))
+
+        // Once "b" is copied too, the run is caught up and the list is written.
+        photos.inner.beforeExport.set(nil)
+        await rig.engine.runOnce(full: false)
+        #expect(rig.exists("Albums/Trip.txt"))
     }
 }

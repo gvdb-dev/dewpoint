@@ -139,7 +139,7 @@ public struct SafeWriter: Sendable {
     ]
 
     /// True if the error, or any error under it (NSUnderlyingErrorKey), is a POSIX network loss.
-    private static func isNetworkLoss(_ error: Error) -> Bool {
+    static func isNetworkLoss(_ error: Error) -> Bool {
         if error is WriteError || error is CancellationError { return false }
         var current: NSError? = error as NSError
         var depth = 0

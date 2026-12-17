@@ -45,6 +45,14 @@ import Testing
         #expect(due(clock: clock, now: days(9.4), lastReminded: days(8)) == nil)
     }
 
+    @Test func pluralsFollowTheCount() {
+        let size = ByteCountFormatter.string(fromByteCount: 500, countStyle: .file)
+        #expect(Reminder.notSeen(destination: "N", days: 1, newItems: 1, newBytes: 500).text
+                == "N not seen for 1 day. 1 new item (\(size)) is only in iCloud.")
+        #expect(Reminder.notSeen(destination: "N", days: 7, newItems: 2, newBytes: 500).text
+                == "N not seen for 7 days. 2 new items (\(size)) are only in iCloud.")
+    }
+
     @Test func caughtUpText() {
         #expect(Reminders.caughtUp(destinationName: "Home NAS").text == "Home NAS is caught up. Safe to switch off.")
         #expect(Reminders.caughtUpDue(copiedThisRun: 3, pendingAfter: 0))

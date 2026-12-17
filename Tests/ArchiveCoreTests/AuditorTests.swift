@@ -82,4 +82,37 @@ import Testing
         }
         #expect(try env.ledger.pending(for: "A", limit: 10).isEmpty)
     }
+
+    @Test func unreadableFileDoesNotStallAudit() async throws {
+        let env = try Env()
+        let locked = try add(env, "a-locked", Data(repeating: 1, count: 10))
+        try add(env, "b-fine", Data(repeating: 2, count: 10))
+        let lockedURL = env.root.appendingPathComponent(locked)
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: lockedURL.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: lockedURL.path) }
+
+        // A small budget: the unreadable file uses up the first pass's turn.
+        let first = try await Auditor(ledger: env.ledger, budgetBytes: 10).run(destination: "A", root: env.root)
+        #expect(first.unreadable == [locked])
+        #expect(first.checked == 0)
+        #expect(first.bad.isEmpty)
+        #expect(try env.ledger.pending(for: "A", limit: 10).isEmpty)
+        // The next pass starts with a file not yet attempted, not the unreadable one again.
+        let second = try await Auditor(ledger: env.ledger, budgetBytes: 10).run(destination: "A", root: env.root)
+        #expect(second.checked == 1)
+        #expect(second.unreadable.isEmpty)
+    }
+
+    @Test func classifiesReadErrors() {
+        let timeout = POSIXError(.ETIMEDOUT)
+        let wrapped = NSError(domain: NSCocoaErrorDomain, code: 512,
+                              userInfo: [NSUnderlyingErrorKey: timeout as NSError])
+        #expect(Auditor.classify(timeout, rootExists: true) == .destinationGone)
+        #expect(Auditor.classify(wrapped, rootExists: true) == .destinationGone)
+        #expect(Auditor.classify(POSIXError(.EIO), rootExists: false) == .destinationGone)
+        #expect(Auditor.classify(POSIXError(.ENOENT), rootExists: true) == .missing)
+        #expect(Auditor.classify(CocoaError(.fileReadNoSuchFile), rootExists: true) == .missing)
+        #expect(Auditor.classify(POSIXError(.EACCES), rootExists: true) == .unreadable)
+        #expect(Auditor.classify(POSIXError(.EIO), rootExists: true) == .unreadable)
+    }
 }

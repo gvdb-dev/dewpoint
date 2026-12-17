@@ -8,7 +8,10 @@ public enum Reminder: Equatable, Sendable {
         switch self {
         case let .notSeen(destination, days, newItems, newBytes):
             let size = ByteCountFormatter.string(fromByteCount: newBytes, countStyle: .file)
-            return "\(destination) not seen for \(days) days. \(newItems) new items (\(size)) are only in iCloud."
+            let dayText = days == 1 ? "1 day" : "\(days) days"
+            let itemText = newItems == 1 ? "1 new item" : "\(newItems) new items"
+            let verb = newItems == 1 ? "is" : "are"
+            return "\(destination) not seen for \(dayText). \(itemText) (\(size)) \(verb) only in iCloud."
         case let .caughtUp(destination):
             return "\(destination) is caught up. Safe to switch off."
         }

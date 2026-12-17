@@ -1794,3 +1794,53 @@ private struct ByIDResolver: DestinationResolver {
         #expect(copying.get() == [.copying(remaining: 1, eta: nil)])
     }
 }
+
+extension ScanningTests {
+    @Test func destinationThatComesBackMidRunIsResumed() async throws {
+        let drive = FakeSource(kinds: [.driveFile], scope: "drive",
+                               items: [item("d", daysOld: 0, kind: .driveFile, scope: "drive")])
+        let gate = Gate()
+        drive.beforeHanding.set { try await gate.wait() }
+        let rig = try Rig(items: threeItems(), sources: [drive])
+        defer { rig.cleanUp() }
+        // Away at the run's start and for two more probes, then there.
+        let resolves = Locked(0)
+        let root = rig.root
+        let engine = Engine(ledger: rig.ledger, sources: [rig.source, drive], destinations: [rig.destination],
+                            resolver: ClosureResolver {
+                                resolves.update { n -> Int in n += 1; return n } <= 3 ? .failure(.away) : .success(root)
+                            }, disk: rig.disk, now: { t0 },
+                            log: { [logged = rig.logged] line in logged.update { $0.append(line) } })
+        await engine.setReprobeInterval(0.02)
+        let run = Task { await engine.scanAndRun(full: false) }
+
+        // The slow scan is still going when the destination comes back, and copying resumes.
+        #expect(await eventually { rig.source.exported.get().count == 3 })
+        #expect(gate.waiting == 1)
+        #expect(rig.source.exported.get() == ["a", "b", "c"])
+        #expect(rig.logged.get().contains("Synology: back, carrying on"))
+        #expect(resolves.get() >= 4)
+        #expect(await eventually { await engine.statuses[rig.destination.id] == .checking })
+
+        gate.open()
+        await run.value
+        #expect(drive.exported.get() == ["d"])
+        #expect(rig.exists("SHA256SUMS"))
+        #expect(await engine.statuses[rig.destination.id] == .caughtUp(lastCopy: t0))
+
+        // Once the run has ended, it is no longer looked for.
+        let after = resolves.get()
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(resolves.get() == after)
+    }
+
+    @Test func awayDestinationIsNotProbedOnceScansEnd() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        rig.resolver.result.set(.failure(.away))
+        await rig.engine.setReprobeInterval(0.01)
+        await rig.engine.scanAndRun(full: false)
+        #expect(await rig.status() == .waiting(lastSeen: nil))
+        #expect(!rig.logged.get().contains { $0.hasSuffix("back, carrying on") })
+    }
+}

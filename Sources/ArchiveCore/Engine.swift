@@ -133,6 +133,15 @@ public actor Engine {
         onPublish = hook
     }
 
+    /// How often, during a run whose scans are still going, a destination that is away is
+    /// looked for again (see `resumeWhenBack`).
+    private var reprobeInterval: TimeInterval = 60
+
+    /// For tests: a shorter `reprobeInterval`.
+    func setReprobeInterval(_ seconds: TimeInterval) {
+        reprobeInterval = seconds
+    }
+
     /// For tests: runs before each file the audit checks (and before it asks whether to stop).
     func setBeforeAuditCheck(_ hook: (@Sendable () async -> Void)?) {
         beforeAuditCheck = hook
@@ -381,25 +390,72 @@ public actor Engine {
         fullRequested = false
         while true {
             var albums: [(file: String, ids: [String])]?
+            var away: [Destination] = []
             for destination in destinations {
                 if stopRequested { break }
-                let status = await run(destination, full: full)
-                if case .caughtUp = status {
-                    // Caught up is published only once the lists are written (in `finish`).
-                    // Lists are written only then, so they change when albums do, not with
-                    // every run of a long copy. A stopped run publishes nothing more.
-                    if !halted {
-                        if albums == nil { albums = await albumFiles() }
-                        await finish(destination, caughtUp: status, albums: albums ?? [])
-                    }
-                } else {
-                    publish(status, for: destination.id)
+                if case .waiting = await runAndPublish(destination, full: full, albums: &albums) {
+                    away.append(destination)
                 }
-                refreshReport(for: destination.id)
             }
+            await resumeWhenBack(away, full: full, albums: &albums)
             guard fullRequested, !halted else { break }
             fullRequested = false
             full = true
+        }
+    }
+
+    /// Runs one destination and publishes how it ended. Returns that status.
+    private func runAndPublish(_ destination: Destination, full: Bool,
+                               albums: inout [(file: String, ids: [String])]?) async -> ArchiveStatus {
+        let status = await run(destination, full: full)
+        if case .caughtUp = status {
+            // Caught up is published only once the lists are written (in `finish`).
+            // Lists are written only then, so they change when albums do, not with
+            // every run of a long copy. A stopped run publishes nothing more.
+            if !halted {
+                if albums == nil { albums = await albumFiles() }
+                await finish(destination, caughtUp: status, albums: albums ?? [])
+            }
+        } else {
+            publish(status, for: destination.id)
+        }
+        refreshReport(for: destination.id)
+        return status
+    }
+
+    /// While the scans of this run go on (which can take many minutes), the app's own
+    /// presence check waits, so a destination that went away (a NAS restarted mid-copy) is
+    /// looked for again here every `reprobeInterval`. One that answers is copied to again in
+    /// this run, under the same rules. Ends when the scans end or the run is stopped; the
+    /// app's presence check takes over from there.
+    private func resumeWhenBack(_ away: [Destination], full: Bool,
+                                albums: inout [(file: String, ids: [String])]?) async {
+        var away = away
+        while !away.isEmpty, !halted, !scanningSources.isEmpty {
+            let deadline = ContinuousClock.now + .seconds(reprobeInterval)
+            let timer = Task { [weak self] in
+                try? await Task.sleep(until: deadline, clock: .continuous)
+                await self?.wakeCopying()
+            }
+            // Woken by each chunk recorded too, so the deadline is checked again.
+            while !halted, !scanningSources.isEmpty, ContinuousClock.now < deadline {
+                await waitForScans()
+            }
+            timer.cancel()
+            if halted || scanningSources.isEmpty { break }
+            var stillAway: [Destination] = []
+            for destination in away {
+                if halted { break }
+                guard case .success = await resolver.resolve(destination) else {
+                    stillAway.append(destination)
+                    continue
+                }
+                log?("\(destination.name): back, carrying on")
+                if case .waiting = await runAndPublish(destination, full: full, albums: &albums) {
+                    stillAway.append(destination)
+                }
+            }
+            away = stillAway
         }
     }
 

@@ -72,9 +72,10 @@ final class BookmarkResolver: DestinationResolver, @unchecked Sendable {
         var stale = false
         let url: URL
         do {
-            // No .withoutMounting: an ejected share is mounted again. No UI, as this runs
-            // every minute in the background.
-            url = try URL(resolvingBookmarkData: d.bookmark, options: [.withSecurityScope, .withoutUI],
+            // No .withoutMounting and no .withoutUI: the spike showed that with only
+            // .withSecurityScope an ejected share is mounted again, silently, with the
+            // credentials stored in the keychain and no prompt.
+            url = try URL(resolvingBookmarkData: d.bookmark, options: [.withSecurityScope],
                           relativeTo: nil, bookmarkDataIsStale: &stale)
         } catch {
             log("\(d.name): bookmark didn't resolve: \(Self.describe(error))")

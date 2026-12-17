@@ -2,7 +2,12 @@ import Foundation
 
 /// What the menu bar shows for one destination.
 public enum ArchiveStatus: Equatable, Sendable {
+    /// Only once everything is copied and the destination's lists (`SHA256SUMS`, albums)
+    /// are written: it is then safe to switch the destination off.
     case caughtUp(lastCopy: Date?)
+    /// Scanning the sources for new files, or (in a full run) checking every copy is still
+    /// at the destination. Not yet known to be caught up.
+    case checking
     case copying(remaining: Int, eta: TimeInterval?)
     /// The destination is away (NAS off). Quiet: nothing for the user to do.
     case waiting(lastSeen: Date?)

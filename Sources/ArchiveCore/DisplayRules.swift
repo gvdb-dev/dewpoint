@@ -1,0 +1,150 @@
+import Foundation
+
+/// What the app's last check found at a destination.
+public enum Presence: Equatable, Sendable {
+    case present
+    case away
+    case problem(DestinationProblem)
+}
+
+/// Where the app's current run is.
+public enum RunPhase: Equatable, Sendable {
+    case idle
+    /// Scanning the sources: nothing the engine said before can be called caught up.
+    case scanning
+    /// Copying (and, when caught up, writing lists and checking copies).
+    case copying
+}
+
+/// How the app turns the engine's statuses and its own presence checks into what the menu
+/// shows, when it checks for each destination and when it starts a run.
+public enum DisplayRules {
+    /// While a destination is away there is no disk to wake, so it is looked for every minute.
+    public static let awayCheckInterval: TimeInterval = 60
+    /// While it is there and idle, every ten minutes, so the NAS's disks can sleep. A run
+    /// checks it again before copying, and losing it mid-run shows in the writes.
+    public static let presentCheckInterval: TimeInterval = 600
+    /// The minute timer can fire a little early.
+    static let slack: TimeInterval = 5
+
+    /// The status to show for one destination.
+    /// - While a run scans, "checking" (an engine status from before the scan may be an old
+    ///   "caught up"); only attention is shown over it.
+    /// - Later in a run the engine's word is freshest; before the engine has one, "checking".
+    /// - Otherwise a fresher presence check wins: a folder to choose again needs attention,
+    ///   and a destination that is away shows as waiting (never as an old "caught up" over
+    ///   new files waiting for it), unless the engine already says it needs attention.
+    /// - A `.checking` left from a stopped run means nothing is known: nil.
+    public static func status(engine: ArchiveStatus?, presence: Presence?, phase: RunPhase,
+                              destinationName: String, lastSeen: Date?) -> ArchiveStatus? {
+        switch phase {
+        case .scanning:
+            if case .needsAttention = engine { return engine }
+            return .checking
+        case .copying:
+            return engine ?? .checking
+        case .idle:
+            break
+        }
+        let engine = engine == .checking ? nil : engine
+        switch presence {
+        case .problem:
+            // The engine's own words for the same thing.
+            return .needsAttention("Choose the folder on \(destinationName) again")
+        case .away:
+            switch engine {
+            case .needsAttention, .waiting: return engine
+            default: return .waiting(lastSeen: lastSeen)
+            }
+        case .present, nil:
+            return engine
+        }
+    }
+
+    /// What an engine status says about whether the destination is there, if anything.
+    public static func presence(from status: ArchiveStatus?) -> Presence? {
+        switch status {
+        case .waiting: return .away
+        case .copying, .caughtUp, .pausedLowDisk: return .present
+        case .checking, .needsAttention, nil: return nil
+        }
+    }
+
+    /// Whether to look for a destination now.
+    public static func checkDue(presence: Presence?, lastCheck: Date?, now: Date) -> Bool {
+        guard let lastCheck, presence != nil else { return true }
+        let interval = presence == .present ? presentCheckInterval : awayCheckInterval
+        return now.timeIntervalSince(lastCheck) >= interval - slack || now < lastCheck
+    }
+
+    /// Whether a check should start a run: a destination that has just appeared starts one
+    /// at once, otherwise the schedule decides, and only if something is there to copy to.
+    /// A manual schedule never starts one.
+    public static func shouldStartRun(schedule: RunSchedule, appeared: Bool, anyPresent: Bool,
+                                      lastRun: Date?, now: Date, calendar: Calendar = .current) -> Bool {
+        guard schedule.runsOnItsOwn else { return false }
+        if appeared { return true }
+        return anyPresent && schedule.isDue(lastRun: lastRun, now: now, calendar: calendar)
+    }
+
+    /// When a run that just ended counts as having checked a destination: it reached it.
+    public static func reached(_ status: ArchiveStatus?) -> Bool {
+        switch status {
+        case .caughtUp, .copying, .pausedLowDisk: return true
+        case .checking, .waiting, .needsAttention, nil: return false
+        }
+    }
+}
+
+/// Which attention texts have been notified, so each is notified once, also across engine
+/// rebuilds. Kept per destination id and text; a text shown at several destinations at once
+/// (a source that can't be read) is notified once.
+public struct AttentionNotices: Equatable, Sendable {
+    private var notified: Set<String> = []
+
+    public init() {}
+
+    /// Takes the statuses shown now (nil: not known yet, which forgets nothing) and the ids
+    /// of every destination still set up; returns the texts to notify.
+    public mutating func update(_ shown: [DestinationID: ArchiveStatus?], destinations: Set<DestinationID>) -> [String] {
+        notified = notified.filter { destinations.contains(Self.id(of: $0)) }
+        var post: [String] = []
+        for (id, status) in shown.sorted(by: { $0.key < $1.key }) {
+            guard let status else { continue }
+            let mine = notified.filter { Self.id(of: $0) == id }
+            if case .needsAttention(let text) = status {
+                let key = Self.key(id, text)
+                notified.subtract(mine.subtracting([key]))
+                if !notified.contains(key) {
+                    let alreadyShown = notified.contains { Self.text(of: $0) == text }
+                    notified.insert(key)
+                    if !alreadyShown, !post.contains(text) { post.append(text) }
+                }
+            } else {
+                notified.subtract(mine)
+            }
+        }
+        return post
+    }
+
+    private static func key(_ id: DestinationID, _ text: String) -> String { "\(id)\n\(text)" }
+    private static func id(of key: String) -> String { String(key.prefix { $0 != "\n" }) }
+    private static func text(of key: String) -> String {
+        key.firstIndex(of: "\n").map { String(key[key.index(after: $0)...]) } ?? ""
+    }
+}
+
+/// DewPoint's own presence probe files, `.dewpoint-probe-<uuid>`. One can be left behind if
+/// the NAS went away between writing and removing it; those over an hour old are removed
+/// after the next good probe. Nothing else at a destination is ever removed this way.
+public enum ProbeFiles {
+    public static let prefix = ".dewpoint-probe-"
+    public static let leftoverAge: TimeInterval = 3600
+
+    public static func isLeftover(name: String, modified: Date, now: Date) -> Bool {
+        guard name.hasPrefix(prefix) else { return false }
+        let rest = name.dropFirst(prefix.count)
+        guard UUID(uuidString: String(rest)) != nil else { return false }
+        return now.timeIntervalSince(modified) > leftoverAge
+    }
+}

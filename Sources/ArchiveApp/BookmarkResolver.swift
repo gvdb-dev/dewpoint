@@ -8,11 +8,12 @@ import Foundation
 /// after a long wait (NSCocoaError 512 wrapping ETIMEDOUT). So each check resolves the
 /// bookmark with mounting allowed (an ejected share is mounted again, in about 4 s), then
 /// writes, syncs and removes a probe file `.dewpoint-probe-<uuid>` at the folder's root.
+/// After a good probe, DewPoint's own probe files left there over an hour ago (the NAS
+/// went away mid-probe) are removed; nothing else is.
 /// All of it runs on a thread of its own and must finish within `timeout`, or the
 /// destination counts as away. The caller (the main thread, the engine) never waits longer.
 final class BookmarkResolver: DestinationResolver, @unchecked Sendable {
     static let timeout: TimeInterval = 10
-    static let probePrefix = ".dewpoint-probe-"
 
     private let lock = NSLock()
     /// Destinations with a check still going (perhaps stuck past its timeout). No second
@@ -112,7 +113,7 @@ final class BookmarkResolver: DestinationResolver, @unchecked Sendable {
 
     /// Writes, syncs and removes a probe file. The write is what proves the NAS is there.
     private func probe(_ root: URL, _ d: Destination) -> Result<URL, DestinationProblem> {
-        let file = root.appendingPathComponent("\(Self.probePrefix)\(UUID().uuidString)")
+        let file = root.appendingPathComponent("\(ProbeFiles.prefix)\(UUID().uuidString)")
         let fd = open(file.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o644)
         guard fd >= 0 else { return failed(errno, root, d, "create the probe file") }
         let bytes = Array("dewpoint\n".utf8)
@@ -125,7 +126,25 @@ final class BookmarkResolver: DestinationResolver, @unchecked Sendable {
             log("\(d.name): couldn't remove the probe file \(file.lastPathComponent): \(String(cString: strerror(errno)))")
         }
         if error != 0 { return failed(error, root, d, "write the probe file") }
+        removeLeftoverProbes(at: root, d)
         return .success(root)
+    }
+
+    private func removeLeftoverProbes(at root: URL, _ d: Destination) {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) else { return }
+        let now = Date()
+        for name in names where name.hasPrefix(ProbeFiles.prefix) {
+            let path = root.appendingPathComponent(name).path
+            var info = stat()
+            guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { continue }
+            let modified = Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec))
+            guard ProbeFiles.isLeftover(name: name, modified: modified, now: now) else { continue }
+            if unlink(path) == 0 {
+                log("\(d.name): removed a probe file left from an earlier check: \(name)")
+            } else {
+                log("\(d.name): couldn't remove the leftover probe file \(name): \(String(cString: strerror(errno)))")
+            }
+        }
     }
 
     private func failed(_ code: Int32, _ root: URL, _ d: Destination, _ step: String) -> Result<URL, DestinationProblem> {

@@ -38,6 +38,19 @@ enum AppFiles {
         }
     }
 
+    /// True if written.
+    @discardableResult
+    static func write(_ data: Data, to url: URL, log: ActivityLog) -> Bool {
+        do {
+            try createSupportDirectory()
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch {
+            log.write("Couldn't save \(url.lastPathComponent): \(error.localizedDescription)")
+            return false
+        }
+    }
+
     static func save(_ value: some Encodable, to url: URL, log: ActivityLog) {
         do {
             try createSupportDirectory()

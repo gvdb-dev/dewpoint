@@ -210,6 +210,20 @@ import Testing
 
     // MARK: Nothing missed
 
+    @Test func problemCountsBySource() throws {
+        let ledger = try memory()
+        let a = item("a"), b = item("b"), d = item("d", kind: .driveFile)
+        try ledger.recordScan([a, b], scope: "photos", at: t0)
+        try ledger.recordScan([d], scope: "drive", at: t0)
+        try ledger.recordProblem(a, for: "A", reason: "x", at: t0)
+        try ledger.recordProblem(b, for: "A", reason: "x", at: t0)
+        try ledger.recordProblem(d, for: "A", reason: "x", at: t0)
+        try ledger.recordProblem(d, for: "B", reason: "x", at: t0)
+        #expect(try ledger.problemCountsByScope(for: "A") == ["photos": 2, "drive": 1])
+        #expect(try ledger.problemCountsByScope(for: "B") == ["drive": 1])
+        #expect(try ledger.problemCountsByScope(for: "C").isEmpty)
+    }
+
     @Test func problemsAreRecordedAndClearedOnSuccess() throws {
         let ledger = try memory()
         let a = item("a"), b = item("b"), gone = item("gone")

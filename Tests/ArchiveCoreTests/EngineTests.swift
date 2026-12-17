@@ -279,7 +279,101 @@ private struct Rig {
         #expect(await rig.status() == .needsAttention("iCloud Drive can't be found. Was it moved or renamed?"))
         drive.scanError.set(nil)
         await rig.engine.scanAll()
+        #expect(await rig.status() == .checking)
+        await rig.engine.runOnce(full: false)
         #expect(await rig.status() == .caughtUp(lastCopy: t0))
+    }
+
+    @Test func scanFailureBlocksCaughtUp() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
+
+        rig.source.scanError.set(POSIXError(.EIO))
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        let text = "Couldn't check Photos for new files: \(POSIXError(.EIO).localizedDescription)"
+        #expect(await rig.status() == .needsAttention(text))
+        #expect(rig.logged.get().contains { $0.hasPrefix("Couldn't scan Photos: ") })
+        // What the ledger knew is kept.
+        #expect(try rig.ledger.stats(for: rig.destination.id).removedAtSource == 0)
+
+        rig.source.scanError.set(nil)
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
+    }
+
+    @Test func caughtUpOnlyAfterListsAreWritten() async throws {
+        let photos = FakeAlbumSource(items: albumItems(), lists: ["Trip": ["a"]])
+        let rig = try Rig(items: [], sources: [photos])
+        defer { rig.cleanUp() }
+        // At each status published: was it caught up, and were the lists there then?
+        let seen = Locked<[(caughtUp: Bool, sums: Bool, album: Bool)]>([])
+        let root = rig.root
+        await rig.engine.setOnPublish { _, status in
+            let fm = FileManager.default
+            var caughtUp = false
+            if case .caughtUp = status { caughtUp = true }
+            seen.update { $0.append((caughtUp: caughtUp,
+                                     sums: fm.fileExists(atPath: root.appendingPathComponent("SHA256SUMS").path),
+                                     album: fm.fileExists(atPath: root.appendingPathComponent("Albums/Trip.txt").path))) }
+        }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        let caughtUps = seen.get().filter(\.caughtUp)
+        #expect(!caughtUps.isEmpty)
+        #expect(caughtUps.allSatisfy { $0.sums && $0.album })
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
+    }
+
+    @Test func listsNotWrittenMeansNotCaughtUp() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        let published = Locked<[ArchiveStatus]>([])
+        // The destination goes away after the last copy, before the lists are written.
+        let resolves = Locked(0)
+        let root = rig.root
+        let engine = Engine(ledger: rig.ledger, sources: [rig.source], destinations: [rig.destination],
+                            resolver: ClosureResolver {
+                                resolves.update { n -> Int in n += 1; return n } == 1 ? .success(root) : .failure(.away)
+                            }, disk: rig.disk, now: { t0 })
+        await engine.setOnPublish { _, status in published.update { $0.append(status) } }
+        await engine.scanAll()
+        await engine.runOnce(full: false)
+        #expect(!rig.exists("SHA256SUMS"))
+        #expect(!published.get().contains { if case .caughtUp = $0 { return true } else { return false } })
+        #expect(await engine.statuses[rig.destination.id] == .waiting(lastSeen: t0))
+    }
+
+    @Test func scanningIsNeverShownAsCaughtUp() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
+
+        // During the next scan, and after it, until the run decides.
+        rig.source.scanDelay.set(.milliseconds(200))
+        let engine = rig.engine
+        let scan = Task { await engine.scanAll() }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(await rig.status() == .checking)
+        await scan.value
+        #expect(await rig.status() == .checking)
+        rig.source.scanDelay.set(nil)
+
+        // A full run's check of every copy is checking too, never the old caught up.
+        let published = Locked<[ArchiveStatus]>([])
+        await engine.setOnPublish { _, status in published.update { $0.append(status) } }
+        await engine.scanAll()
+        await engine.runOnce(full: true)
+        let all = published.get()
+        #expect(all.first == .checking)
+        #expect(all.last == .caughtUp(lastCopy: t0))
+        #expect(all.filter { if case .caughtUp = $0 { return true } else { return false } }.count == 1)
     }
 
     @Test func failedScanDoesNotMarkItemsRemoved() async throws {
@@ -745,7 +839,7 @@ private struct Rig {
 
         rig.source.scanError.set(nil)
         await rig.engine.scanAll()
-        #expect(await rig.status() == .caughtUp(lastCopy: nil))
+        #expect(await rig.status() == .checking)
         await rig.engine.runOnce(full: false)
         #expect(await rig.status() == .caughtUp(lastCopy: t0))
     }
@@ -1201,14 +1295,16 @@ private struct Rig {
                                                 withIntermediateDirectories: true)
         await rig.engine.scanAll()
         await rig.engine.runOnce(full: false)
-        #expect(await rig.status() == .caughtUp(lastCopy: t0))
         let error = await rig.engine.reports[rig.destination.id]?.checksumsError
         // The reason alone: the menu puts it in its own words.
         #expect(error?.isEmpty == false)
         #expect(error?.contains("SHA256SUMS") == false)
+        // Not caught up without its checksum file.
+        #expect(await rig.status() == .needsAttention(StatusWords.checksumsError(error ?? "")))
 
         try FileManager.default.removeItem(at: rig.root.appendingPathComponent("SHA256SUMS"))
         await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
         #expect(await rig.engine.reports[rig.destination.id]?.checksumsError == nil)
         #expect(rig.exists("SHA256SUMS"))
     }
@@ -1307,7 +1403,7 @@ private struct Rig {
         await rig.engine.runOnce(full: false)
         await rig.engine.runOnce(full: false)
         // Logged once, when it changes.
-        #expect(rig.logged.get() == ["Synology: Waiting for Synology, not seen yet"])
+        #expect(rig.logged.get() == ["Synology: Checking for new files\u{2026}", "Synology: Waiting for Synology, not seen yet"])
     }
 
     @Test func unreadableSourceIsLoggedOnceNotPerItem() async throws {

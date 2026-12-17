@@ -227,6 +227,19 @@ public final class Ledger: @unchecked Sendable {
         }
     }
 
+    /// Problems at this destination by the scope of their item's source.
+    public func problemCountsByScope(for destination: DestinationID) throws -> [String: Int] {
+        try queue.sync {
+            let rows = try query("""
+                SELECT i.scope, COUNT(*)
+                FROM copies c JOIN items i ON c.item_id = i.id AND c.kind = i.kind
+                WHERE c.destination = ? AND c.last_error IS NOT NULL
+                GROUP BY i.scope
+                """, [.text(destination)]) { (scope: $0.text(0), count: Int($0.int(1))) }
+            return Dictionary(uniqueKeysWithValues: rows.map { ($0.scope, $0.count) })
+        }
+    }
+
     /// The user has seen the problem. It comes back if the item fails again.
     public func dismissProblem(_ problem: ItemProblem, for destination: DestinationID) throws {
         try queue.sync {

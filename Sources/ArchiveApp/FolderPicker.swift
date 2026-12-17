@@ -34,23 +34,13 @@ enum FolderPicker {
     }
 }
 
-/// A source whose folder can't be reached (its bookmark no longer resolves). It takes the
-/// source's place so the engine shows "Can't read ..." instead of quietly skipping it.
-struct UnavailableSource: Source {
-    let kinds: Set<ItemKind>
-    let folderName: String?
-    let scope: String
-
-    func scan() async throws -> [SourceItem] { throw SourceError.accessDenied(scope) }
-    func export(_ item: SourceItem, into sink: ByteSink) async throws { throw SourceError.accessDenied(scope) }
-    func release(_ item: SourceItem) async {}
-}
-
-/// The sources the engine reads, built from the settings, with security-scoped access to
-/// each picked folder held until the next build.
-@MainActor
-final class SourceAccess {
-    private var held: [URL] = []
+/// Security-scoped access to the source folders. Each folder's bookmark is resolved by its
+/// `BookmarkedFolderSource` when the engine first scans it (and again after a failed scan),
+/// on whatever thread the scan runs, so this is guarded by a lock. Access is held until the
+/// next build of the sources.
+final class SourceAccess: @unchecked Sendable {
+    private let lock = NSLock()
+    private var held: [String: URL] = [:]
     private let log: ActivityLog
 
     init(log: ActivityLog) {
@@ -60,52 +50,56 @@ final class SourceAccess {
     /// Sources in the order of `AppSettings.activeScopes`. `renewed` is called with fresh
     /// bookmark data for a folder whose bookmark macOS called stale.
     func makeSources(_ settings: AppSettings, isPro: Bool,
-                     renewed: (_ id: String, _ bookmark: Data) -> Void) -> [any Source] {
-        var started: [URL] = []
+                     renewed: @escaping @Sendable (_ id: String, _ bookmark: Data) -> Void) -> [any Source] {
+        // The engine that used the old ones has stopped.
+        let old: [URL] = lock.withLock {
+            defer { held = [:] }
+            return Array(held.values)
+        }
+        for url in old { url.stopAccessingSecurityScopedResource() }
+
         var sources: [any Source] = []
         if settings.photosOn {
             sources.append(PhotosSource(includeShared: settings.sharedAlbumsOn))
         }
         if settings.driveOn, let drive = settings.drive {
-            if let url = open(drive, renewed: renewed) {
-                started.append(url)
-                sources.append(FolderSource(root: url, kind: .driveFile, folderName: nil))
-            } else {
-                sources.append(UnavailableSource(kinds: [.driveFile], folderName: nil, scope: "drive"))
-            }
+            sources.append(BookmarkedFolderSource(kind: .driveFile, folderName: nil) { [self] in
+                try open(drive, label: "iCloud Drive", renewed: renewed)
+            })
         }
         for folder in ProLimits.usableFolders(settings.folders, isPro: isPro) where folder.isOn {
-            if let url = open(folder, renewed: renewed) {
-                started.append(url)
-                sources.append(FolderSource(root: url, kind: .folderFile, folderName: folder.name))
-            } else {
-                sources.append(UnavailableSource(kinds: [.folderFile], folderName: folder.name,
-                                                 scope: "folder:\(folder.name)"))
-            }
+            sources.append(BookmarkedFolderSource(kind: .folderFile, folderName: folder.name) { [self] in
+                try open(folder, label: folder.name, renewed: renewed)
+            })
         }
-        // Access to the new set is held before the old is let go.
-        for url in held { url.stopAccessingSecurityScopedResource() }
-        held = started
         return sources
     }
 
-    private func open(_ folder: SourceFolder, renewed: (String, Data) -> Void) -> URL? {
+    private func open(_ folder: SourceFolder, label: String, renewed: @Sendable (String, Data) -> Void) throws -> URL {
         var stale = false
+        let url: URL
         do {
-            let url = try URL(resolvingBookmarkData: folder.bookmark, options: [.withSecurityScope, .withoutUI],
-                              relativeTo: nil, bookmarkDataIsStale: &stale)
-            guard url.startAccessingSecurityScopedResource() else {
-                log.write("\(folder.name): access to \(url.path) wasn't granted")
-                return nil
-            }
-            if stale, let data = try? FolderPicker.bookmark(for: url) {
-                renewed(folder.id, data)
-                log.write("\(folder.name): bookmark was stale and has been renewed")
-            }
-            return url
+            url = try URL(resolvingBookmarkData: folder.bookmark, options: [.withSecurityScope, .withoutUI],
+                          relativeTo: nil, bookmarkDataIsStale: &stale)
         } catch {
-            log.write("\(folder.name): bookmark didn't resolve: \(error.localizedDescription)")
-            return nil
+            let ns = error as NSError
+            log.write("\(label): bookmark didn't resolve: \(ns.domain) \(ns.code)")
+            throw error
         }
+        guard url.startAccessingSecurityScopedResource() else {
+            log.write("\(label): access to \(url.path) wasn't granted")
+            throw CocoaError(.fileReadNoPermission)
+        }
+        let previous: URL? = lock.withLock {
+            defer { held[folder.id] = url }
+            return held[folder.id]
+        }
+        previous?.stopAccessingSecurityScopedResource()
+        if stale, let data = try? url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil,
+                                                   relativeTo: nil) {
+            renewed(folder.id, data)
+            log.write("\(label): bookmark was stale and has been renewed")
+        }
+        return url
     }
 }

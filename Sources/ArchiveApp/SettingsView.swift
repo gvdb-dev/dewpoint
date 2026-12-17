@@ -81,9 +81,10 @@ struct SourcesSection: View {
                         Text(folder.name)
                         Text(model.settings.pickedPaths[folder.id] ?? "").truncationMode(.middle)
                     }
+                    .disabled(!model.isPro)
+                    // Taking a folder out stays possible without Pro; only adding is Pro.
                     Button("Remove") { model.removeFolder(folder.id) }
                 }
-                .disabled(!model.isPro)
             }
             Button("Add a Folder…") { folderNotice = noticeText(model.addFolder()) }
             if let folderNotice { Text(folderNotice).font(.caption).foregroundStyle(.orange) }

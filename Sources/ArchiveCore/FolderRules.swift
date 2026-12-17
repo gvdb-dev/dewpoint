@@ -23,16 +23,26 @@ public enum FolderRules {
         }
     }
 
-    /// True if one folder is the other or inside it (compared without case, as the disk may
-    /// be). A destination inside a source would copy the archive into itself, over and over.
-    public static func overlap(_ a: URL, _ b: URL) -> Bool {
-        let first = components(a)
-        let second = components(b)
+    /// The path to keep for a folder just picked (it is there now): symlinks resolved, so
+    /// later checks can compare paths as text.
+    public static func storedPath(for picked: URL) -> String {
+        picked.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    /// True if the folder just picked is a stored folder or inside it, or holds it (compared
+    /// without case, as the disk may be). A destination inside a source would copy the
+    /// archive into itself, over and over. Only `picked` is resolved (through `resolve`); a
+    /// stored path is compared as text and never touched, since it may be on a NAS that is
+    /// switched off, and this runs on the main thread.
+    public static func overlap(_ picked: URL, storedPath: String,
+                               resolve: (URL) -> String = storedPath(for:)) -> Bool {
+        let first = components(resolve(picked))
+        let second = components(storedPath)
         let shorter = min(first.count, second.count)
         return Array(first.prefix(shorter)) == Array(second.prefix(shorter))
     }
 
-    private static func components(_ url: URL) -> [String] {
-        url.standardizedFileURL.resolvingSymlinksInPath().pathComponents.filter { $0 != "/" }.map { $0.lowercased() }
+    private static func components(_ path: String) -> [String] {
+        (path as NSString).standardizingPath.split(separator: "/").map { $0.lowercased() }
     }
 }

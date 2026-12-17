@@ -35,6 +35,8 @@ public struct AppSettings: Codable, Sendable {
     public var pickedPaths: [String: String] = [:]
     /// When each destination was last there, kept across launches.
     public var lastSeen: [DestinationID: Date] = [:]
+    /// When a run last reached each destination and finished.
+    public var lastChecked: [DestinationID: Date] = [:]
     /// When a "not seen" reminder was last sent for each destination.
     public var lastReminded: [DestinationID: Date] = [:]
     public var schedule: RunSchedule = .hourly
@@ -74,7 +76,7 @@ public struct AppSettings: Codable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case setupDone, photosOn, sharedAlbumsOn, drive, driveOn, folders, usedFolderNames, destinations,
-             destinationsAdded, pickedPaths, lastSeen, lastReminded, schedule, reminderDays, diskFloorGB, lastRun
+             destinationsAdded, pickedPaths, lastSeen, lastChecked, lastReminded, schedule, reminderDays, diskFloorGB, lastRun
     }
 
     /// Missing keys take their defaults, so a file from an older version keeps its setup.
@@ -92,6 +94,7 @@ public struct AppSettings: Codable, Sendable {
         destinationsAdded = try c.decodeIfPresent([DestinationID: Date].self, forKey: .destinationsAdded) ?? d.destinationsAdded
         pickedPaths = try c.decodeIfPresent([String: String].self, forKey: .pickedPaths) ?? d.pickedPaths
         lastSeen = try c.decodeIfPresent([DestinationID: Date].self, forKey: .lastSeen) ?? d.lastSeen
+        lastChecked = try c.decodeIfPresent([DestinationID: Date].self, forKey: .lastChecked) ?? d.lastChecked
         lastReminded = try c.decodeIfPresent([DestinationID: Date].self, forKey: .lastReminded) ?? d.lastReminded
         schedule = try c.decodeIfPresent(RunSchedule.self, forKey: .schedule) ?? d.schedule
         reminderDays = try c.decodeIfPresent(Int.self, forKey: .reminderDays) ?? d.reminderDays

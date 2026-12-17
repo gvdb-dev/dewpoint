@@ -15,6 +15,21 @@ import Testing
         #expect(words(.caughtUp(lastCopy: ago(60))) == "Caught up. Safe to switch off.")
     }
 
+    @Test func checking() {
+        #expect(words(.checking) == "Checking for new files\u{2026}")
+        #expect(!words(.checking).contains("..."))
+    }
+
+    @Test func lastChecked() {
+        #expect(StatusWords.lastChecked(ago(5 * 60), now: now) == "Last checked 5 min ago")
+        #expect(StatusWords.lastChecked(ago(3), now: now) == "Last checked just now")
+        #expect(StatusWords.lastChecked(nil, now: now) == "Not checked yet")
+    }
+
+    @Test func checkingIsBusy() {
+        #expect(StatusWords.overall([.caughtUp(lastCopy: nil), .checking], hasProblems: false) == .copying)
+    }
+
     @Test func copyingWithCountAndTimeLeft() {
         #expect(words(.copying(remaining: 1_240, eta: 20 * 60)) == "Copying, 1,240 left, about 20 min")
         #expect(words(.copying(remaining: 1_240, eta: nil)) == "Copying, 1,240 left")

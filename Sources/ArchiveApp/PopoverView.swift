@@ -76,6 +76,8 @@ struct DestinationRow: View {
                 Text(model.statusText(for: destination, now: now))
                     .foregroundStyle(isAttention ? Color.orange : Color.primary)
                     .fixedSize(horizontal: false, vertical: true)
+                Text(model.lastCheckedText(for: destination, now: now))
+                    .font(.caption).foregroundStyle(.secondary)
                 if let report = model.reports[destination.id] {
                     HStack(alignment: .top) {
                         VStack(alignment: .leading, spacing: 2) {
@@ -93,7 +95,8 @@ struct DestinationRow: View {
                     if report.auditDue > 0 {
                         Text(StatusWords.auditDue(report.auditDue)).font(.caption).foregroundStyle(.secondary)
                     }
-                    if let error = report.checksumsError {
+                    if let error = report.checksumsError,
+                       model.statusText(for: destination, now: now) != StatusWords.checksumsError(error) {
                         Text(StatusWords.checksumsError(error)).font(.caption).foregroundStyle(.orange)
                             .fixedSize(horizontal: false, vertical: true)
                     }

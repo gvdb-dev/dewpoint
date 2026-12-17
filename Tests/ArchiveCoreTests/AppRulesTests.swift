@@ -145,14 +145,43 @@ import Testing
     }
 
     @Test func overlappingFolders() {
-        let drive = URL(fileURLWithPath: "/Users/guy/Library/Mobile Documents/com~apple~CloudDocs")
-        #expect(FolderRules.overlap(drive, drive))
-        #expect(FolderRules.overlap(drive.appendingPathComponent("Archive"), drive))
-        #expect(FolderRules.overlap(drive, drive.appendingPathComponent("Archive")))
-        #expect(FolderRules.overlap(URL(fileURLWithPath: "/Volumes/Media/"), URL(fileURLWithPath: "/Volumes/Media")))
-        #expect(!FolderRules.overlap(URL(fileURLWithPath: "/Volumes/Media"), drive))
+        let drive = "/Users/guy/Library/Mobile Documents/com~apple~CloudDocs"
+        let asIs: (URL) -> String = { $0.path }
+        func overlap(_ picked: String, _ stored: String) -> Bool {
+            FolderRules.overlap(URL(fileURLWithPath: picked), storedPath: stored, resolve: asIs)
+        }
+        #expect(overlap(drive, drive))
+        #expect(overlap(drive + "/Archive", drive))
+        #expect(overlap(drive, drive + "/Archive"))
+        #expect(overlap("/Volumes/Media/", "/Volumes/Media"))
+        #expect(overlap("/Volumes/media/Archive", "/Volumes/Media"))
+        #expect(!overlap("/Volumes/Media", drive))
         // A shared prefix is not a parent folder.
-        #expect(!FolderRules.overlap(URL(fileURLWithPath: "/Volumes/Media"), URL(fileURLWithPath: "/Volumes/Media2")))
+        #expect(!overlap("/Volumes/Media", "/Volumes/Media2"))
+    }
+
+    @Test func overlapNeverTouchesStoredPaths() {
+        // A stored path on a NAS that is switched off: only the picked folder is resolved.
+        let stored = "/Volumes/NotMounted-\(UUID().uuidString)/Archive"
+        let resolved = Locked<[String]>([])
+        let picked = URL(fileURLWithPath: "/Volumes/Other/Archive")
+        let result = FolderRules.overlap(picked, storedPath: stored) { url in
+            resolved.update { $0.append(url.path) }
+            return url.path
+        }
+        #expect(!result)
+        #expect(resolved.get() == ["/Volumes/Other/Archive"])
+        #expect(FolderRules.overlap(URL(fileURLWithPath: stored + "/Sub"), storedPath: stored) { $0.path })
+    }
+
+    @Test func storedPathResolvesSymlinks() throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("link-\(UUID().uuidString)")
+        let real = base.appendingPathComponent("real")
+        try FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let link = base.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+        #expect(FolderRules.storedPath(for: link) == FolderRules.storedPath(for: real))
     }
 }
 
@@ -177,6 +206,7 @@ import Testing
         settings.usedFolderNames = ["Scans"]
         settings.lastSeen = ["D": utc("2026-12-17T09:00:00Z")]
         settings.pickedPaths = ["D": "/Volumes/Media/Archive"]
+        settings.lastChecked = ["D": utc("2026-12-17T08:00:00Z")]
         let back = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
         #expect(back.setupDone)
         #expect(back.schedule == .daily(hour: 2, minute: 30))
@@ -186,6 +216,7 @@ import Testing
         #expect(back.usedFolderNames == ["Scans"])
         #expect(back.lastSeen == settings.lastSeen)
         #expect(back.pickedPaths == settings.pickedPaths)
+        #expect(back.lastChecked == settings.lastChecked)
     }
 
     @Test func missingKeysTakeTheirDefaults() throws {

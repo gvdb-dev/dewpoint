@@ -5,13 +5,6 @@ import Observation
 import Photos
 import ServiceManagement
 
-/// Whether the last presence check found a destination.
-enum Presence: Equatable {
-    case present
-    case away
-    case problem(DestinationProblem)
-}
-
 /// What came of picking a folder.
 enum PickResult: Equatable {
     case done
@@ -28,6 +21,7 @@ enum PickResult: Equatable {
 @MainActor
 @Observable
 final class AppModel {
+    /// How often the app looks at whether a check is due (see `DisplayRules.checkDue`).
     static let presenceInterval: Duration = .seconds(60)
     static let reminderCheckInterval: TimeInterval = 15 * 60
 
@@ -39,7 +33,11 @@ final class AppModel {
     private(set) var statuses: [DestinationID: ArchiveStatus] = [:]
     private(set) var reports: [DestinationID: DestinationReport] = [:]
     private(set) var presence: [DestinationID: Presence] = [:]
-    private(set) var isRunning = false
+    /// Problems at each destination from sources still copied (the menu bar icon counts
+    /// only these; the list keeps them all).
+    private(set) var activeProblemCounts: [DestinationID: Int] = [:]
+    private(set) var phase: RunPhase = .idle
+    var isRunning: Bool { phase != .idle }
     /// "Check everything" was asked for during a run; it starts when the run ends.
     private(set) var fullQueued = false
     /// Set when the app can't work at all (the ledger couldn't be opened).
@@ -62,7 +60,12 @@ final class AppModel {
     @ObservationIgnored private var rebuildPending = false
     /// A run that is going should stop after its current file (new settings are waiting).
     @ObservationIgnored private var stopWanted = false
-    @ObservationIgnored private var notifiedAttention: Set<String> = []
+    /// When each destination was last looked for.
+    @ObservationIgnored private var lastChecks: [DestinationID: Date] = [:]
+    /// A run stopped or held back by new settings, started again after them (true: full).
+    @ObservationIgnored private var rerunAfterRebuild: Bool?
+    @ObservationIgnored private var notices = AttentionNotices()
+    @ObservationIgnored private var savedSettings: Data?
     @ObservationIgnored private var lastReminderCheck: Date?
     @ObservationIgnored private var loginStatusTick = 0
 
@@ -113,36 +116,27 @@ final class AppModel {
         activeDestinations.contains { $0.id == destination.id }
     }
 
-    /// The status to show: a fresher presence check wins over the engine's last word,
-    /// so a destination switched off after it caught up shows as waiting, not caught up.
+    /// The status to show (see `DisplayRules.status`).
     func displayStatus(for destination: Destination) -> ArchiveStatus? {
-        switch presence[destination.id] {
-        case .problem:
-            // The engine's own words for the same thing.
-            return .needsAttention("Choose the folder on \(destination.name) again")
-        case .away:
-            if case .needsAttention = statuses[destination.id] { return statuses[destination.id] }
-            if case .waiting = statuses[destination.id] { return statuses[destination.id] }
-            return .waiting(lastSeen: settings.lastSeen[destination.id])
-        case .present, nil:
-            return statuses[destination.id]
-        }
+        DisplayRules.status(engine: statuses[destination.id], presence: presence[destination.id], phase: phase,
+                            destinationName: destination.name, lastSeen: settings.lastSeen[destination.id])
     }
 
     func statusText(for destination: Destination, now: Date = .now) -> String {
-        guard let status = displayStatus(for: destination) else {
-            return isRunning ? "Checking…" : "Not checked yet"
-        }
+        guard let status = displayStatus(for: destination) else { return "Not checked yet" }
         return StatusWords.text(status, destination: destination.name,
                                 lastSeen: settings.lastSeen[destination.id], now: now)
+    }
+
+    func lastCheckedText(for destination: Destination, now: Date = .now) -> String {
+        StatusWords.lastChecked(settings.lastChecked[destination.id], now: now)
     }
 
     var overallState: OverallState {
         guard settings.setupDone else { return .notSetUp }
         let active = activeDestinations
         let hasProblems = active.contains { d in
-            guard let report = reports[d.id] else { return false }
-            return report.problemCount > 0 || report.checksumsError != nil
+            (activeProblemCounts[d.id] ?? 0) > 0 || reports[d.id]?.checksumsError != nil
         }
         return StatusWords.overall(active.map(displayStatus(for:)), hasProblems: hasProblems)
     }
@@ -187,11 +181,15 @@ final class AppModel {
                 startRun(full: true, reason: "Check everything")
             }
         }
-        guard let engine, !stopWanted else { return }
+        guard let engine, !stopWanted else {
+            // Held back by new settings: started again once they are applied.
+            if stopWanted { rerunAfterRebuild = full || (rerunAfterRebuild ?? false) }
+            return
+        }
         let started = Date()
         settings.lastRun = started
         save()
-        isRunning = true
+        phase = .scanning
         log.write("Run started (\(reason)\(full ? ", checking everything" : ""))")
         let activity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiated, .idleSystemSleepDisabled], reason: "DewPoint is copying to your archive")
@@ -205,13 +203,19 @@ final class AppModel {
         if let counts = await engine.reports.values.first?.scopeCounts {
             log.write("Scanned: " + counts.map { "\(StatusWords.scopeName($0.scope)) \($0.total)" }.joined(separator: ", "))
         }
+        phase = .copying
         if !stopWanted { await engine.runOnce(full: full) }
         poller.cancel()
         ProcessInfo.processInfo.endActivity(activity)
-        isRunning = false
+        phase = .idle
         await refresh(from: engine)
-        await afterRun(engine, started: started)
-        log.write("Run ended")
+        await afterRun(engine, started: started, completed: !stopWanted)
+        if stopWanted {
+            rerunAfterRebuild = full || (rerunAfterRebuild ?? false)
+            log.write("Run stopped for new settings; it starts again after them")
+        } else {
+            log.write("Run ended")
+        }
     }
 
     /// During a run: the statuses, once a second, and the stop if new settings wait.
@@ -228,27 +232,41 @@ final class AppModel {
         await notifyAttention()
     }
 
+    /// Counts the problems that weigh on the menu bar icon: those from sources still copied.
+    private func refreshActiveProblems() async {
+        guard let ledger else { return }
+        let scopes = Set(settings.activeScopes(isPro: isPro))
+        var counts: [DestinationID: Int] = [:]
+        for destination in activeDestinations {
+            let id = destination.id
+            let byScope = await Task.detached { (try? ledger.problemCountsByScope(for: id)) ?? [:] }.value
+            counts[id] = byScope.filter { scopes.contains($0.key) }.values.reduce(0, +)
+        }
+        activeProblemCounts = counts
+    }
+
     /// A run finds out whether each destination is there sooner than the minute's check
     /// (which waits while a run goes), so its statuses update the presence shown.
     private func syncPresence() {
         for destination in activeDestinations {
-            let found: Presence?
-            switch statuses[destination.id] {
-            case .waiting: found = .away
-            case .copying, .caughtUp, .pausedLowDisk: found = .present
-            case .needsAttention, nil: found = nil
-            }
-            guard let found, presence[destination.id] != found else { continue }
+            guard let found = DisplayRules.presence(from: statuses[destination.id]),
+                  presence[destination.id] != found else { continue }
             if presence[destination.id] != nil { log.write("\(destination.name): \(Self.describe(found))") }
             presence[destination.id] = found
+            lastChecks[destination.id] = Date()
         }
     }
 
-    private func afterRun(_ engine: Engine, started: Date) async {
+    private func afterRun(_ engine: Engine, started: Date, completed: Bool) async {
         for (id, seen) in await engine.lastSeen where seen > (settings.lastSeen[id] ?? .distantPast) {
             settings.lastSeen[id] = seen
         }
+        let finished = Date()
+        for destination in activeDestinations where completed && DisplayRules.reached(statuses[destination.id]) {
+            settings.lastChecked[destination.id] = finished
+        }
         save()
+        await refreshActiveProblems()
         guard let ledger else { return }
         var anyCaughtUp = false
         for destination in activeDestinations {
@@ -290,42 +308,44 @@ final class AppModel {
         enqueue { [weak self] in await self?.checkPresence(forceRun: false) }
     }
 
-    /// Every minute when nothing else is going: is each destination there? One that has
-    /// just appeared is copied to at once; otherwise a run starts when the schedule says,
-    /// if any destination is there to copy to.
+    /// When nothing else is going, every minute: is each destination there? A destination
+    /// away is looked for every minute, one that is there every ten (so its disks can
+    /// sleep; see `DisplayRules.checkDue`). One that has just appeared is copied to at once;
+    /// otherwise a run starts when the schedule says, if any destination is there.
     private func checkPresence(forceRun: Bool) async {
         guard settings.setupDone, engine != nil else { return }
         var appeared = false
-        var anyPresent = false
         for destination in activeDestinations {
-            let now: Presence
+            let id = destination.id
+            guard forceRun || DisplayRules.checkDue(presence: presence[id], lastCheck: lastChecks[id], now: Date()) else {
+                continue
+            }
+            let found: Presence
             switch await resolver.resolve(destination) {
             case .success:
-                now = .present
-                anyPresent = true
-                settings.lastSeen[destination.id] = Date()
+                found = .present
+                settings.lastSeen[id] = Date()
             case .failure(.away):
-                now = .away
+                found = .away
             case .failure(let problem):
-                now = .problem(problem)
+                found = .problem(problem)
             }
-            let before = presence[destination.id]
-            if before != now { log.write("\(destination.name): \(Self.describe(now))") }
-            if now == .present, before != .present { appeared = true }
-            presence[destination.id] = now
+            lastChecks[id] = Date()
+            let before = presence[id]
+            if before != found { log.write("\(destination.name): \(Self.describe(found))") }
+            if found == .present, before != .present { appeared = true }
+            presence[id] = found
         }
         save()
         await notifyAttention()
         await checkReminders()
 
+        let anyPresent = activeDestinations.contains { presence[$0.id] == .present }
         if forceRun {
             startRun(full: false, reason: "Run now")
-        } else if settings.schedule.runsOnItsOwn {
-            if appeared {
-                startRun(full: false, reason: "destination appeared")
-            } else if anyPresent, settings.schedule.isDue(lastRun: settings.lastRun, now: Date()) {
-                startRun(full: false, reason: "schedule")
-            }
+        } else if DisplayRules.shouldStartRun(schedule: settings.schedule, appeared: appeared, anyPresent: anyPresent,
+                                              lastRun: settings.lastRun, now: Date()) {
+            startRun(full: false, reason: appeared ? "destination appeared" : "schedule")
         }
     }
 
@@ -360,15 +380,12 @@ final class AppModel {
         }
     }
 
-    /// A notification for each attention text that wasn't showing before.
+    /// A notification for each attention text not notified before (see `AttentionNotices`).
     private func notifyAttention() async {
-        var texts: Set<String> = []
-        for destination in activeDestinations {
-            if case .needsAttention(let text) = displayStatus(for: destination) { texts.insert(text) }
-        }
-        let new = texts.subtracting(notifiedAttention)
-        notifiedAttention = texts
-        for text in new.sorted() {
+        var shown: [DestinationID: ArchiveStatus?] = [:]
+        for destination in activeDestinations { shown[destination.id] = displayStatus(for: destination) }
+        let texts = notices.update(shown, destinations: Set(settings.destinations.map(\.id)))
+        for text in texts {
             await notify(text, title: "DewPoint needs attention")
         }
     }
@@ -407,11 +424,16 @@ final class AppModel {
         stopWanted = false
         guard settings.setupDone, let ledger else { return }
         let inactive = settings.inactiveScopes(isPro: isPro)
-        await Task.detached {
-            for scope in inactive { try? ledger.recordScan([], scope: scope, at: Date()) }
+        let failures = await Task.detached { () -> [String] in
+            var failures: [String] = []
+            for scope in inactive {
+                do { try ledger.recordScan([], scope: scope, at: Date()) } catch { failures.append("\(scope): \(error)") }
+            }
+            return failures
         }.value
+        for failure in failures { log.write("Couldn't mark a source that is off as not copied: \(failure)") }
         let sources = sourceAccess.makeSources(settings, isPro: isPro) { [weak self] id, data in
-            self?.renewSourceBookmark(id, data)
+            Task { @MainActor in self?.renewSourceBookmark(id, data) }
         }
         let destinations = activeDestinations
         resolver.keepOnly(Set(destinations.map(\.id)))
@@ -423,13 +445,19 @@ final class AppModel {
         statuses = [:]
         // Each destination counts as newly there at the next check, so a run follows.
         presence = [:]
+        lastChecks = [:]
         await engine.refreshReports()
         reports = await engine.reports
+        await refreshActiveProblems()
         log.write("Copying \(sources.map { StatusWords.scopeName($0.scope) }.joined(separator: ", ")) to "
                   + "\(destinations.map(\.name).joined(separator: ", ")); \(settings.schedule), "
                   + "reminder after \(settings.reminderDays) days, pause below \(settings.diskFloorGB) GB free"
                   + (inactive.isEmpty ? "" : "; not copying \(inactive.joined(separator: ", "))"))
         enqueue { [weak self] in await self?.checkPresence(forceRun: false) }
+        if let full = rerunAfterRebuild {
+            rerunAfterRebuild = nil
+            startRun(full: full, reason: full ? "Check everything, again after new settings" : "run again after new settings")
+        }
     }
 
     // MARK: Problems
@@ -455,13 +483,18 @@ final class AppModel {
                 await engine.refreshReports()
                 reports = await engine.reports
             }
+            await refreshActiveProblems()
         }
     }
 
     // MARK: Changing the settings
 
+    /// Writes `settings.json`, only when something changed since the last write.
     func save() {
-        AppFiles.save(settings, to: AppFiles.settings, log: log)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(settings), data != savedSettings else { return }
+        if AppFiles.write(data, to: AppFiles.settings, log: log) { savedSettings = data }
     }
 
     /// Changes the settings and saves them; `rebuild` for anything the engine uses.
@@ -497,7 +530,7 @@ final class AppModel {
             update(rebuild: true) {
                 $0.drive = SourceFolder(id: "drive", name: "iCloud Drive", bookmark: bookmark, isOn: true)
                 $0.driveOn = true
-                $0.pickedPaths["drive"] = url.path
+                $0.pickedPaths["drive"] = FolderRules.storedPath(for: url)
             }
             log.write("iCloud Drive chosen: \(url.path)")
             return .done
@@ -519,7 +552,7 @@ final class AppModel {
             update(rebuild: true) {
                 $0.folders.append(folder)
                 $0.usedFolderNames.append(name)
-                $0.pickedPaths[folder.id] = url.path
+                $0.pickedPaths[folder.id] = FolderRules.storedPath(for: url)
             }
             log.write("Folder added: \(name) at \(url.path)")
             return .done
@@ -548,7 +581,7 @@ final class AppModel {
             update(rebuild: true) {
                 $0.destinations.append(destination)
                 $0.destinationsAdded[destination.id] = Date()
-                $0.pickedPaths[destination.id] = url.path
+                $0.pickedPaths[destination.id] = FolderRules.storedPath(for: url)
             }
             log.write("Destination added: \(destination.name) at \(url.path)")
             return .done
@@ -561,9 +594,9 @@ final class AppModel {
     /// destination, so what was copied to it still counts.
     func chooseDestinationAgain(_ id: DestinationID) -> PickResult {
         guard let destination = settings.destinations.first(where: { $0.id == id }) else { return .cancelled }
-        let start = settings.pickedPaths[id].map { URL(fileURLWithPath: $0).deletingLastPathComponent() }
+        // Starts at /Volumes, not the old path: that may be on a NAS that is switched off.
         guard let url = FolderPicker.choose(message: "Choose the folder on \(destination.name) again.",
-                                            prompt: "Choose", startingAt: start ?? URL(fileURLWithPath: "/Volumes")) else {
+                                            prompt: "Choose", startingAt: URL(fileURLWithPath: "/Volumes")) else {
             return .cancelled
         }
         if let clash = clash(url, ignoring: id) { return .refused(clash) }
@@ -573,7 +606,7 @@ final class AppModel {
                 if let index = $0.destinations.firstIndex(where: { $0.id == id }) {
                     $0.destinations[index].bookmark = bookmark
                 }
-                $0.pickedPaths[id] = url.path
+                $0.pickedPaths[id] = FolderRules.storedPath(for: url)
             }
             log.write("Destination chosen again: \(destination.name) at \(url.path)")
             return .done
@@ -611,7 +644,7 @@ final class AppModel {
     /// another source would be copied twice).
     private func clash(_ url: URL, ignoring id: String?) -> String? {
         for (other, path) in settings.pickedPaths.sorted(by: { $0.key < $1.key }) where other != id {
-            guard FolderRules.overlap(url, URL(fileURLWithPath: path)) else { continue }
+            guard FolderRules.overlap(url, storedPath: path) else { continue }
             let isDestination = settings.destinations.contains { $0.id == other }
             return isDestination
                 ? "That folder is, holds or sits inside a destination. Choose another."

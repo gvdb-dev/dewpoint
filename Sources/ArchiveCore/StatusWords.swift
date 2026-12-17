@@ -15,6 +15,7 @@ public enum OverallState: Equatable, Sendable {
 /// The words the menu uses. English, and the same on every Mac whatever its region.
 public enum StatusWords {
     public static let caughtUp = "Caught up. Safe to switch off."
+    public static let checking = "Checking for new files\u{2026}"
 
     /// One destination's status. `lastSeen` is when the app last saw the destination, which
     /// it remembers across launches; the later of it and the status's own date is shown.
@@ -22,6 +23,8 @@ public enum StatusWords {
         switch status {
         case .caughtUp:
             return caughtUp
+        case .checking:
+            return checking
         case let .copying(remaining, eta):
             guard remaining > 0 else { return "Copying" }
             let left = "Copying, \(ScopeCount.grouped(remaining)) left"
@@ -80,7 +83,13 @@ public enum StatusWords {
         "Checksum file couldn't be written: \(reason)"
     }
 
-    /// Attention first (also for any listed problem), then copying; caught up only when
+    /// "Last checked 5 min ago", from the end of the last run that reached the destination.
+    public static func lastChecked(_ date: Date?, now: Date) -> String {
+        guard let date else { return "Not checked yet" }
+        return "Last checked \(ago(date, now: now))"
+    }
+
+    /// Attention first (also for any listed problem), then copying or checking; caught up only when
     /// every destination that is there is caught up and the rest are away.
     public static func overall(_ statuses: [ArchiveStatus?], hasProblems: Bool) -> OverallState {
         if statuses.isEmpty { return .notSetUp }
@@ -91,7 +100,7 @@ public enum StatusWords {
         for status in statuses {
             switch status {
             case .needsAttention: return .needsAttention
-            case .copying: anyCopying = true; allCaughtUpOrAway = false
+            case .copying, .checking: anyCopying = true; allCaughtUpOrAway = false
             case .caughtUp: anyCaughtUp = true
             case .waiting: break
             case .pausedLowDisk, nil: allCaughtUpOrAway = false

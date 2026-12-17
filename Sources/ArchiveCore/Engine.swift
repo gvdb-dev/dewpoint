@@ -59,6 +59,8 @@ public actor Engine {
     private var turnOffCaching: (@Sendable (Int32) -> Int32)?
     /// For tests: runs before each file the audit checks.
     private var beforeAuditCheck: (@Sendable () async -> Void)?
+    /// For tests: told of every status published, in order.
+    private var onPublish: (@Sendable (DestinationID, ArchiveStatus) -> Void)?
     /// Why `SHA256SUMS` could not be written at a destination's last try.
     private var checksumsErrors: [DestinationID: String] = [:]
 
@@ -115,6 +117,11 @@ public actor Engine {
         turnOffCaching = body
     }
 
+    /// For tests: told of every status published, in order (after any source problem is laid over it).
+    func setOnPublish(_ hook: (@Sendable (DestinationID, ArchiveStatus) -> Void)?) {
+        onPublish = hook
+    }
+
     /// For tests: runs before each file the audit checks (and before it asks whether to stop).
     func setBeforeAuditCheck(_ hook: (@Sendable () async -> Void)?) {
         beforeAuditCheck = hook
@@ -146,12 +153,18 @@ public actor Engine {
 
     /// Scans each source and records it under its own scope, so one failed source does not
     /// affect another. A scan that throws is never recorded: that would mark everything
-    /// removed. A call made while a scan is going returns at once.
+    /// removed; the source is shown as needing attention instead, until a scan works. Each
+    /// destination shows `.checking` meanwhile (a destination's own attention stays), never
+    /// an old "caught up": what the scan finds may be new. A call made while a scan is going
+    /// returns at once.
     public func scanAll() async {
         guard !scanning else { return }
         scanning = true
         defer { scanning = false }
 
+        for destination in destinations where !Self.isAttention(ownStatuses[destination.id]) {
+            publish(.checking, for: destination.id)
+        }
         for (index, source) in sources.enumerated() {
             do {
                 let items = try await source.scan()
@@ -163,18 +176,27 @@ public actor Engine {
                 // The source's folder isn't there: say so, rather than quietly copying nothing new.
                 sourceProblems[index] = "\(StatusWords.scopeName(source.scope)) can't be found. Was it moved or renamed?"
             } catch {
-                // Keep what the ledger already knows; the next scan tries again.
+                // What the ledger knows is kept, but nothing new can be known: shown until a
+                // scan works, so the run can't end looking caught up.
+                let reason = Self.shortReason(error)
+                sourceProblems[index] = "Couldn't check \(StatusWords.scopeName(source.scope)) for new files: \(reason)"
+                log?("Couldn't scan \(StatusWords.scopeName(source.scope)): \(reason)")
             }
         }
         // Lay a new problem over each destination, or take a cleared one away.
         for destination in destinations {
-            if let own = ownStatuses[destination.id] {
+            if let own = ownStatuses[destination.id], Self.isAttention(own) {
                 publish(own, for: destination.id)
-            } else if currentSourceProblem != nil {
-                publish(.waiting(lastSeen: lastSeen[destination.id]), for: destination.id)
+            } else {
+                publish(.checking, for: destination.id)
             }
             refreshReport(for: destination.id)
         }
+    }
+
+    private static func isAttention(_ status: ArchiveStatus?) -> Bool {
+        if case .needsAttention = status { return true }
+        return false
     }
 
     // MARK: Running
@@ -199,11 +221,16 @@ public actor Engine {
             for destination in destinations {
                 if stopRequested { break }
                 let status = await run(destination, full: full)
-                publish(status, for: destination.id)
-                // Only once caught up, so lists change when albums do, not with every run of a long copy.
-                if case .caughtUp = status, !stopRequested {
-                    if albums == nil { albums = await albumFiles() }
-                    await finish(destination, albums: albums ?? [])
+                if case .caughtUp = status {
+                    // Caught up is published only once the lists are written (in `finish`).
+                    // Lists are written only then, so they change when albums do, not with
+                    // every run of a long copy. A stopped run publishes nothing more.
+                    if !stopRequested {
+                        if albums == nil { albums = await albumFiles() }
+                        await finish(destination, caughtUp: status, albums: albums ?? [])
+                    }
+                } else {
+                    publish(status, for: destination.id)
                 }
                 refreshReport(for: destination.id)
             }
@@ -215,13 +242,22 @@ public actor Engine {
 
     // MARK: Once caught up
 
-    /// For a destination whose run ended caught up: writes the album lists and
-    /// `SHA256SUMS`, then checks the copies that are due, for at most `auditSlice`. Copies
-    /// found bad are copied again straight away, and the lists written again after.
-    private func finish(_ destination: Destination, albums: [(file: String, ids: [String])]) async {
-        guard case .success(let root) = await resolver.resolve(destination) else { return }
+    /// For a destination whose run ended with nothing left to copy: writes the album lists
+    /// and `SHA256SUMS`, and only then publishes `caughtUp`. Then checks the copies that are
+    /// due, for at most `auditSlice` (reading only, so it runs under caught up). Copies found
+    /// bad are copied again straight away, and the lists written again before caught up is
+    /// published again.
+    private func finish(_ destination: Destination, caughtUp: ArchiveStatus,
+                        albums: [(file: String, ids: [String])]) async {
+        let root: URL
+        switch await resolver.resolve(destination) {
+        case .success(let url): root = url
+        case .failure(let problem):
+            publish(problemStatus(problem, destination), for: destination.id)
+            return
+        }
         let writer = makeWriter(root: root)
-        if await !writeLists(albums, to: destination.id, with: writer) { return }
+        if await !publishAfterLists(caughtUp, albums, destination, writer) { return }
 
         let auditor = Auditor(ledger: ledger, now: now)
         let bad: [String]
@@ -247,10 +283,35 @@ public actor Engine {
         }
         if !bad.isEmpty, !stopRequested {
             let status = await run(destination, full: false)
-            publish(status, for: destination.id)
-            if case .caughtUp = status, !stopRequested {
-                _ = await writeLists(albums, to: destination.id, with: writer)
+            if case .caughtUp = status {
+                if !stopRequested { _ = await publishAfterLists(status, albums, destination, writer) }
+            } else {
+                publish(status, for: destination.id)
             }
+        }
+    }
+
+    /// Writes the lists, then publishes `caughtUp`, or why not: waiting if the destination
+    /// went away, attention if `SHA256SUMS` couldn't be written, nothing if the run was
+    /// stopped. Returns false if the destination went away or the run was stopped.
+    private func publishAfterLists(_ caughtUp: ArchiveStatus, _ albums: [(file: String, ids: [String])],
+                                   _ destination: Destination, _ writer: SafeWriter) async -> Bool {
+        guard await writeLists(albums, to: destination.id, with: writer) else {
+            if !stopRequested { publish(.waiting(lastSeen: lastSeen[destination.id]), for: destination.id) }
+            return false
+        }
+        if let reason = checksumsErrors[destination.id] {
+            publish(.needsAttention(StatusWords.checksumsError(reason)), for: destination.id)
+        } else {
+            publish(caughtUp, for: destination.id)
+        }
+        return true
+    }
+
+    private func problemStatus(_ problem: DestinationProblem, _ destination: Destination) -> ArchiveStatus {
+        switch problem {
+        case .away: return .waiting(lastSeen: lastSeen[destination.id])
+        case .stale, .accessDenied: return .needsAttention("Choose the folder on \(destination.name) again")
         }
     }
 
@@ -368,6 +429,7 @@ public actor Engine {
         } else {
             statuses[destination] = currentSourceProblem.map(ArchiveStatus.needsAttention) ?? status
         }
+        if let current = statuses[destination] { onPublish?(destination, current) }
         if let log, let current = statuses[destination], previous.map({ !Self.sameState($0, current) }) ?? true {
             let name = name(of: destination)
             log("\(name): \(StatusWords.text(current, destination: name, now: now()))")
@@ -377,7 +439,8 @@ public actor Engine {
     /// Same kind of status (and for attention, the same text): progress alone is not a change.
     private static func sameState(_ a: ArchiveStatus, _ b: ArchiveStatus) -> Bool {
         switch (a, b) {
-        case (.caughtUp, .caughtUp), (.copying, .copying), (.waiting, .waiting), (.pausedLowDisk, .pausedLowDisk):
+        case (.caughtUp, .caughtUp), (.copying, .copying), (.waiting, .waiting), (.pausedLowDisk, .pausedLowDisk),
+             (.checking, .checking):
             return true
         case let (.needsAttention(x), .needsAttention(y)):
             return x == y
@@ -393,10 +456,8 @@ public actor Engine {
     private func run(_ destination: Destination, full: Bool) async -> ArchiveStatus {
         let root: URL
         switch await resolver.resolve(destination) {
-        case .failure(.away):
-            return .waiting(lastSeen: lastSeen[destination.id])
-        case .failure(.stale), .failure(.accessDenied):
-            return .needsAttention("Choose the folder on \(destination.name) again")
+        case .failure(let problem):
+            return problemStatus(problem, destination)
         case .success(let url):
             root = url
         }
@@ -411,6 +472,7 @@ public actor Engine {
             // A leftover temp file is harmless; carry on copying.
         }
 
+        if full { publish(.checking, for: destination.id) }
         if full, await !requeueMissing(for: destination, root: root) {
             return .waiting(lastSeen: lastSeen[destination.id])
         }
@@ -485,6 +547,9 @@ public actor Engine {
             log?("Not copied to \(name(of: destination)): \(item.name): Its source is no longer set up.")
             return .skipped("Its source is no longer set up.")
         }
+        // A source whose scan failed (it can't be read or found) waits: its own attention
+        // text says why, and its items aren't tried one by one or listed as problems.
+        if sourceProblems[index] != nil { return .skipped(nil) }
         let source = sources[index]
         let relativePath: String
         do {

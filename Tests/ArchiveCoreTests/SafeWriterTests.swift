@@ -230,6 +230,18 @@ private struct Boom: Error {}
         #expect(partials(in: root).isEmpty)
     }
 
+    @Test func cachingThatCantBeTurnedOffIsItsOwnError() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var writer = SafeWriter(root: root)
+        writer.turnOffCaching = { _ in -1 }
+        await #expect(throws: WriteError.cachingUnsupported) {
+            try await writer.write(relativePath: "a.txt", expectedSize: nil, produce: write("abc"))
+        }
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("a.txt").path))
+        #expect(partials(in: root).isEmpty)
+    }
+
     @Test func lateWritesAreRefused() async throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }

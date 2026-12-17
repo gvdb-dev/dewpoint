@@ -15,6 +15,8 @@ public enum WriteError: Error, Equatable {
     case io(String)
     /// The bytes read back from the destination are not the bytes the source gave.
     case verifyFailed
+    /// The destination can't be read with caching off, so a copy can't be checked there.
+    case cachingUnsupported
 }
 
 /// The only way files reach the destination. Content is written to a hidden temp file
@@ -31,6 +33,9 @@ public struct SafeWriter: Sendable {
     private let now: @Sendable () -> Date
     /// For tests: runs on the closed temp file just before it is read back.
     var beforeReadBack: (@Sendable (URL) throws -> Void)?
+    /// Turns caching off on a descriptor about to be read back; -1 on failure, as `fcntl`.
+    /// Replaceable so tests can make it fail.
+    var turnOffCaching: @Sendable (Int32) -> Int32 = { fcntl($0, F_NOCACHE, 1) }
 
     public init(root: URL, now: @escaping @Sendable () -> Date = Date.init) {
         self.root = root
@@ -64,7 +69,7 @@ public struct SafeWriter: Sendable {
                 throw WriteError.sizeMismatch(expected: expectedSize, got: written.size)
             }
             try beforeReadBack?(temp)
-            let readBack = try Self.uncachedSHA256(of: temp)
+            let readBack = try uncachedSHA256(of: temp)
             guard readBack.size == written.size, readBack.hash == written.hash else {
                 throw WriteError.verifyFailed
             }
@@ -87,7 +92,7 @@ public struct SafeWriter: Sendable {
         let hash = Self.hex(SHA256.hash(data: data))
         do {
             if FileManager.default.fileExists(atPath: target.path),
-               try Self.uncachedSHA256(of: target).hash == hash {
+               try uncachedSHA256(of: target).hash == hash {
                 return WriteResult(relativePath: relativePath, size: Int64(data.count), sha256: hash,
                                    versionedPrevious: nil)
             }
@@ -127,7 +132,7 @@ public struct SafeWriter: Sendable {
             return WriteResult(relativePath: relativePath, size: size, sha256: hash, versionedPrevious: nil)
         }
 
-        if try Self.uncachedSHA256(of: target).hash == hash {
+        if try uncachedSHA256(of: target).hash == hash {
             try fm.removeItem(at: temp)
             return WriteResult(relativePath: relativePath, size: size, sha256: hash, versionedPrevious: nil)
         }
@@ -204,12 +209,13 @@ public struct SafeWriter: Sendable {
 
     /// Hashes the file through a fresh descriptor with caching off, so the bytes come from
     /// the destination rather than from what this Mac still remembers writing.
-    static func uncachedSHA256(of url: URL) throws -> (hash: String, size: Int64) {
+    func uncachedSHA256(of url: URL) throws -> (hash: String, size: Int64) {
+        let chunkSize = Self.chunkSize
         let fd = open(url.path, O_RDONLY | O_CLOEXEC)
         guard fd >= 0 else { throw POSIXError.current() }
         defer { close(fd) }
         // Without this the read-back could come from this Mac's cache, so it would prove nothing.
-        guard fcntl(fd, F_NOCACHE, 1) != -1 else { throw WriteError.io("Can't turn off caching on this destination") }
+        guard turnOffCaching(fd) != -1 else { throw WriteError.cachingUnsupported }
         var hasher = SHA256()
         var size: Int64 = 0
         var buffer = [UInt8](repeating: 0, count: chunkSize)
@@ -223,7 +229,7 @@ public struct SafeWriter: Sendable {
             buffer.withUnsafeBytes { hasher.update(bufferPointer: UnsafeRawBufferPointer(rebasing: $0[..<count])) }
             size += Int64(count)
         }
-        return (hex(hasher.finalize()), size)
+        return (Self.hex(hasher.finalize()), size)
     }
 
     static func hex(_ digest: SHA256.Digest) -> String {

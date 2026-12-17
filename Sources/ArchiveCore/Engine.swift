@@ -48,6 +48,8 @@ public actor Engine {
     private var progress: [DestinationID: (at: Date, status: ArchiveStatus)] = [:]
     /// For tests: handed to every writer, see `SafeWriter.beforeReadBack`.
     private var beforeReadBack: (@Sendable (URL) throws -> Void)?
+    /// For tests: replaces every writer's `SafeWriter.turnOffCaching`.
+    private var turnOffCaching: (@Sendable (Int32) -> Int32)?
 
     private enum Outcome {
         case copied
@@ -59,6 +61,8 @@ public actor Engine {
         case notRecorded
         /// What the destination gave back was not what was written, also when retried.
         case verifyFailed
+        /// The destination can't be read back uncached, so no copy to it can be checked.
+        case cachingUnsupported
         case destinationGone
     }
 
@@ -90,9 +94,15 @@ public actor Engine {
         beforeReadBack = hook
     }
 
+    /// For tests: how each writer turns caching off before a read-back.
+    func setTurnOffCaching(_ body: (@Sendable (Int32) -> Int32)?) {
+        turnOffCaching = body
+    }
+
     private func makeWriter(root: URL) -> SafeWriter {
         var writer = SafeWriter(root: root, now: now)
         writer.beforeReadBack = beforeReadBack
+        if let turnOffCaching { writer.turnOffCaching = turnOffCaching }
         return writer
     }
 
@@ -276,6 +286,9 @@ public actor Engine {
                     failuresInARow = 0
                 case .skipped, .notRecorded:
                     skipped.insert(ItemKey(item))
+                case .cachingUnsupported:
+                    // Every copy would fail the same way, so stop at once.
+                    return .needsAttention("\(destination.name) can't be checked after copying, so DewPoint won't copy to it. Try a different share.")
                 case .verifyFailed:
                     // Not counted as a failure in a row: the copy was written, it just came back wrong.
                     skipped.insert(ItemKey(item))
@@ -363,6 +376,8 @@ public actor Engine {
             outcome = .skipped
         } catch WriteError.verifyFailed {
             outcome = .verifyFailed
+        } catch WriteError.cachingUnsupported {
+            outcome = .cachingUnsupported
         } catch is CancellationError {
             outcome = .skipped
         } catch {

@@ -450,6 +450,20 @@ private struct Rig {
         #expect(await rig.status() == .caughtUp(lastCopy: t0))
     }
 
+    @Test func cachingUnsupportedStopsWithClearText() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        await rig.engine.setTurnOffCaching { _ in -1 }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        // Stopped at the first item, without a retry.
+        #expect(rig.source.exported.get() == ["a"])
+        #expect(await rig.status() == .needsAttention(
+            "Synology can't be checked after copying, so DewPoint won't copy to it. Try a different share."))
+        for i in threeItems() { #expect(!rig.exists(path(i))) }
+        #expect(try rig.ledger.stats(for: rig.destination.id).pending == 3)
+    }
+
     @Test func verifyFailuresAreNotCountedAsAFullDestination() async throws {
         let items = (1...6).map { item("i\($0)", daysOld: $0) }
         let rig = try Rig(items: items)

@@ -50,13 +50,13 @@ struct SetupView: View {
 
     /// What still has to be picked before setup can finish.
     private var missing: String? {
-        let settings = model.settings
-        let photos = settings.photosOn && (model.photosAccess == .authorized || model.photosAccess == .limited)
-        let drive = settings.driveOn && settings.drive != nil
-        let folders = model.isPro && settings.folders.contains { $0.isOn }
-        if !photos && !drive && !folders { return "Allow Photos access or choose iCloud Drive." }
-        if settings.destinations.isEmpty { return "Choose a destination." }
-        return nil
+        let access: PhotosAccessLevel
+        switch model.photosAccess {
+        case .authorized: access = .full
+        case .limited: access = .limited
+        default: access = .none
+        }
+        return SetupRules.missing(model.settings, photosAccess: access, isPro: model.isPro)
     }
 }
 

@@ -17,8 +17,11 @@ final class Locked<Value>: @unchecked Sendable {
 final class FakeSource: Source, @unchecked Sendable {
     let kinds: Set<ItemKind>
     let folderName: String?
+    let scope: String
     let items: Locked<[SourceItem]>
     let scanError = Locked<Error?>(nil)
+    let scanDelay = Locked<Duration?>(nil)
+    let onScan = Locked<(@Sendable () -> Void)?>(nil)
     let shortWrites = Locked<Set<String>>([])
     /// Bytes to write instead of `size`, by id (Shared Album photos report size 0).
     let actualSizes = Locked<[String: Int]>([:])
@@ -29,13 +32,17 @@ final class FakeSource: Source, @unchecked Sendable {
     let maxConcurrent = Locked(0)
     private let active = Locked(0)
 
-    init(kinds: Set<ItemKind> = [.photo], folderName: String? = nil, items: [SourceItem] = []) {
+    init(kinds: Set<ItemKind> = [.photo], folderName: String? = nil, scope: String = "photos",
+         items: [SourceItem] = []) {
         self.kinds = kinds
         self.folderName = folderName
+        self.scope = scope
         self.items = Locked(items)
     }
 
     func scan() async throws -> [SourceItem] {
+        onScan.get()?()
+        if let delay = scanDelay.get() { try await Task.sleep(for: delay) }
         if let error = scanError.get() { throw error }
         return items.get()
     }
@@ -62,6 +69,12 @@ final class FakeResolver: DestinationResolver, @unchecked Sendable {
     let result: Locked<Result<URL, DestinationProblem>>
     init(_ result: Result<URL, DestinationProblem>) { self.result = Locked(result) }
     func resolve(_ d: Destination) async -> Result<URL, DestinationProblem> { result.get() }
+}
+
+struct ClosureResolver: DestinationResolver {
+    let body: @Sendable () -> Result<URL, DestinationProblem>
+    init(_ body: @escaping @Sendable () -> Result<URL, DestinationProblem>) { self.body = body }
+    func resolve(_ d: Destination) async -> Result<URL, DestinationProblem> { body() }
 }
 
 final class FakeDisk: DiskSpace, @unchecked Sendable {

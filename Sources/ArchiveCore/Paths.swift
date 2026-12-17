@@ -7,6 +7,8 @@ public enum ItemKind: String, Codable, Sendable {
 public struct SourceItem: Hashable, Sendable {
     public var id: String
     public var kind: ItemKind
+    /// Which source the item belongs to (see `Source.scope`).
+    public var scope: String
     public var name: String
     /// Album name for shared photos, source-relative folder path for files.
     public var group: String?
@@ -16,10 +18,11 @@ public struct SourceItem: Hashable, Sendable {
     /// Changes when the content changes.
     public var fingerprint: String
 
-    public init(id: String, kind: ItemKind, name: String, group: String?,
+    public init(id: String, kind: ItemKind, scope: String, name: String, group: String?,
                 date: Date, size: Int64, fingerprint: String) {
         self.id = id
         self.kind = kind
+        self.scope = scope
         self.name = name
         self.group = group
         self.date = date

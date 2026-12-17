@@ -7,25 +7,25 @@ func utc(_ s: String) -> Date {
 }
 
 @Test func photoGoesUnderYearAndMonth() {
-    let item = SourceItem(id: "A", kind: .photo, name: "IMG_0001.HEIC", group: nil,
+    let item = SourceItem(id: "A", kind: .photo, scope: "photos", name: "IMG_0001.HEIC", group: nil,
                           date: utc("2026-03-14T10:00:00Z"), size: 1, fingerprint: "f")
     #expect(Paths.relativePath(for: item, folderName: nil) == "Photos/2026/03/IMG_0001.HEIC")
 }
 
 @Test func sharedPhotoGoesUnderItsAlbum() {
-    let item = SourceItem(id: "B", kind: .sharedPhoto, name: "IMG_1.JPG", group: "Family (reduced size)",
+    let item = SourceItem(id: "B", kind: .sharedPhoto, scope: "photos", name: "IMG_1.JPG", group: "Family (reduced size)",
                           date: utc("2026-03-14T10:00:00Z"), size: 1, fingerprint: "f")
     #expect(Paths.relativePath(for: item, folderName: nil) == "Shared Albums/Family (reduced size)/IMG_1.JPG")
 }
 
 @Test func driveFileKeepsItsTree() {
-    let item = SourceItem(id: "C", kind: .driveFile, name: "a.pdf", group: "Work/2025",
+    let item = SourceItem(id: "C", kind: .driveFile, scope: "drive", name: "a.pdf", group: "Work/2025",
                           date: utc("2026-03-14T10:00:00Z"), size: 1, fingerprint: "f")
     #expect(Paths.relativePath(for: item, folderName: nil) == "Drive/Work/2025/a.pdf")
 }
 
 @Test func folderFileUsesFolderName() {
-    let item = SourceItem(id: "D", kind: .folderFile, name: "x.png", group: nil,
+    let item = SourceItem(id: "D", kind: .folderFile, scope: "folder:Scans", name: "x.png", group: nil,
                           date: utc("2026-03-14T10:00:00Z"), size: 1, fingerprint: "f")
     #expect(Paths.relativePath(for: item, folderName: "Scans") == "Folders/Scans/x.png")
 }

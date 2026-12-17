@@ -47,7 +47,7 @@ public final class Ledger: @unchecked Sendable {
             try exec("PRAGMA synchronous = NORMAL")
             try exec("""
                 CREATE TABLE IF NOT EXISTS items(
-                    id TEXT NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, grp TEXT,
+                    id TEXT NOT NULL, kind TEXT NOT NULL, scope TEXT NOT NULL, name TEXT NOT NULL, grp TEXT,
                     date REAL NOT NULL, size INTEGER NOT NULL, fingerprint TEXT NOT NULL,
                     last_seen REAL NOT NULL, removed_at REAL,
                     PRIMARY KEY(id, kind));
@@ -63,6 +63,7 @@ public final class Ledger: @unchecked Sendable {
                 CREATE INDEX IF NOT EXISTS paths_path ON paths(path);
                 CREATE UNIQUE INDEX IF NOT EXISTS paths_unique ON paths(path COLLATE NOCASE);
                 CREATE INDEX IF NOT EXISTS items_pending ON items(removed_at, date);
+                CREATE INDEX IF NOT EXISTS items_scope ON items(scope, last_seen);
                 """)
         } catch {
             sqlite3_close(handle)
@@ -75,33 +76,33 @@ public final class Ledger: @unchecked Sendable {
 
     // MARK: Scanning
 
-    /// Upserts the scanned items. Items of the given kinds that are not in the scan are
-    /// marked removed at the source; an item that reappears stops being removed.
-    public func recordScan(_ items: [SourceItem], kinds: Set<ItemKind>, at date: Date) throws {
+    /// Upserts the items from one source's scan, stored under `scope` (the source's scope).
+    /// Items of that scope that are not in the scan are marked removed at the source; an item
+    /// that reappears stops being removed. Other sources' items are untouched.
+    /// Items are keyed by id and kind, so ids must be unique across sources of the same kind.
+    public func recordScan(_ items: [SourceItem], scope: String, at date: Date) throws {
         try queue.sync {
             try exec("BEGIN IMMEDIATE")
             do {
                 let upsert = try prepare("""
-                    INSERT INTO items(id, kind, name, grp, date, size, fingerprint, last_seen, removed_at)
-                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, NULL)
-                    ON CONFLICT(id, kind) DO UPDATE SET name = excluded.name, grp = excluded.grp,
+                    INSERT INTO items(id, kind, scope, name, grp, date, size, fingerprint, last_seen, removed_at)
+                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                    ON CONFLICT(id, kind) DO UPDATE SET scope = excluded.scope, name = excluded.name, grp = excluded.grp,
                         date = excluded.date, size = excluded.size, fingerprint = excluded.fingerprint,
                         last_seen = excluded.last_seen, removed_at = NULL
                     """, [])
                 defer { sqlite3_finalize(upsert) }
                 for item in items {
-                    try bind(upsert, [.text(item.id), .text(item.kind.rawValue), .text(item.name),
+                    try bind(upsert, [.text(item.id), .text(item.kind.rawValue), .text(scope), .text(item.name),
                                       item.group.map(Bind.text) ?? .null, .real(item.date.timeIntervalSince1970),
                                       .int(item.size), .text(item.fingerprint), .real(date.timeIntervalSince1970)])
                     guard sqlite3_step(upsert) == SQLITE_DONE else { throw failure() }
                     sqlite3_reset(upsert)
                 }
-                for kind in kinds {
-                    try run("""
-                        UPDATE items SET removed_at = ?
-                        WHERE kind = ? AND last_seen < ? AND removed_at IS NULL
-                        """, [.real(date.timeIntervalSince1970), .text(kind.rawValue), .real(date.timeIntervalSince1970)])
-                }
+                try run("""
+                    UPDATE items SET removed_at = ?
+                    WHERE scope = ? AND last_seen < ? AND removed_at IS NULL
+                    """, [.real(date.timeIntervalSince1970), .text(scope), .real(date.timeIntervalSince1970)])
                 try exec("COMMIT")
             } catch {
                 try? exec("ROLLBACK")
@@ -117,7 +118,7 @@ public final class Ledger: @unchecked Sendable {
     public func pending(for destination: DestinationID, limit: Int) throws -> [SourceItem] {
         try queue.sync {
             try query("""
-                SELECT i.id, i.kind, i.name, i.grp, i.date, i.size, i.fingerprint
+                SELECT i.id, i.kind, i.scope, i.name, i.grp, i.date, i.size, i.fingerprint
                 FROM items i LEFT JOIN copies c
                   ON c.item_id = i.id AND c.kind = i.kind AND c.destination = ?
                 WHERE i.removed_at IS NULL AND (c.fingerprint IS NULL OR c.fingerprint != i.fingerprint)
@@ -125,9 +126,9 @@ public final class Ledger: @unchecked Sendable {
                 LIMIT ?
                 """, [.text(destination), .int(Int64(limit))]) { row in
                 SourceItem(id: row.text(0), kind: ItemKind(rawValue: row.text(1)) ?? .photo,
-                           name: row.text(2), group: row.optionalText(3),
-                           date: Date(timeIntervalSince1970: row.real(4)), size: row.int(5),
-                           fingerprint: row.text(6))
+                           scope: row.text(2), name: row.text(3), group: row.optionalText(4),
+                           date: Date(timeIntervalSince1970: row.real(5)), size: row.int(6),
+                           fingerprint: row.text(7))
             }
         }
     }

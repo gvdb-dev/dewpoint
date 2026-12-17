@@ -6,6 +6,10 @@ public protocol Source: Sendable {
     var kinds: Set<ItemKind> { get }
     /// The user's name for a chosen folder; nil for Photos and iCloud Drive.
     var folderName: String? { get }
+    /// Which source an item belongs to, unique among sources: "photos" for Photos, "drive"
+    /// for iCloud Drive, "folder:<folderName>" for a chosen folder. Items carry it, a scan
+    /// replaces only the ledger's items of this scope, and the engine routes by it.
+    var scope: String { get }
     func scan() async throws -> [SourceItem]
     /// Writes the item's current content to `url`.
     func export(_ item: SourceItem, to url: URL) async throws

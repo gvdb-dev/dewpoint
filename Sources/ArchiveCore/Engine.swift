@@ -16,6 +16,10 @@ public actor Engine {
     static let rateWindow = 20
     /// Write failures in a row (no success between) that stop a destination's run.
     static let failureLimit = 5
+    /// Copied files checked between yields during a full re-check.
+    static let checkChunk = 500
+    /// The remaining count and estimate are refreshed at most this often during a run.
+    static let progressInterval: TimeInterval = 1
 
     private let ledger: Ledger
     private let sources: [any Source]
@@ -24,6 +28,7 @@ public actor Engine {
     private let disk: any DiskSpace
     private let floor: Int64
     private let now: @Sendable () -> Date
+    private let fileExists: @Sendable (URL) throws -> Bool
 
     public private(set) var statuses: [DestinationID: ArchiveStatus] = [:]
     public private(set) var lastSeen: [DestinationID: Date] = [:]
@@ -32,7 +37,11 @@ public actor Engine {
     private var pausedForDisk = false
     private var stopRequested = false
     private var running = false
+    private var scanning = false
+    /// A full run asked for while another run was going; done when that one finishes.
+    private var fullRequested = false
     private var recent: [(bytes: Int64, seconds: TimeInterval)] = []
+    private var progress: [DestinationID: (at: Date, status: ArchiveStatus)] = [:]
 
     private enum Outcome {
         case copied
@@ -40,6 +49,8 @@ public actor Engine {
         case skipped
         /// The write failed at the destination for a reason other than it being gone.
         case failed(Error)
+        /// Written, but the ledger could not record it; copied again (a no-op) next run.
+        case notRecorded
         case destinationGone
     }
 
@@ -49,10 +60,13 @@ public actor Engine {
         init(_ item: SourceItem) { id = item.id; kind = item.kind }
     }
 
+    /// `fileExists` is used by the full re-check: it returns false only when the file is
+    /// plainly missing and throws for anything else (such as a network timeout).
     public init(ledger: Ledger, sources: [any Source], destinations: [Destination],
                 resolver: any DestinationResolver, disk: any DiskSpace,
                 floor: Int64 = 20_000_000_000,
-                now: @escaping @Sendable () -> Date = Date.init) {
+                now: @escaping @Sendable () -> Date = Date.init,
+                fileExists: @escaping @Sendable (URL) throws -> Bool = Engine.fileExists) {
         self.ledger = ledger
         self.sources = sources
         self.destinations = destinations
@@ -60,17 +74,32 @@ public actor Engine {
         self.disk = disk
         self.floor = floor
         self.now = now
+        self.fileExists = fileExists
+    }
+
+    /// False for ENOENT or ENOTDIR; throws the POSIX error for anything else.
+    public static func fileExists(_ url: URL) throws -> Bool {
+        var info = stat()
+        if lstat(url.path, &info) == 0 { return true }
+        let code = errno
+        if code == ENOENT || code == ENOTDIR { return false }
+        throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
     }
 
     // MARK: Scanning
 
-    /// Scans each source and records it separately, so one failed source does not affect
-    /// another. A scan that throws is never recorded: that would mark everything removed.
+    /// Scans each source and records it under its own scope, so one failed source does not
+    /// affect another. A scan that throws is never recorded: that would mark everything
+    /// removed. A call made while a scan is going returns at once.
     public func scanAll() async {
+        guard !scanning else { return }
+        scanning = true
+        defer { scanning = false }
+
         for (index, source) in sources.enumerated() {
             do {
                 let items = try await source.scan()
-                try ledger.recordScan(items, kinds: source.kinds, at: now())
+                try ledger.recordScan(items, scope: source.scope, at: now())
                 sourceProblems[index] = nil
             } catch SourceError.accessDenied {
                 sourceProblems[index] = Self.accessMessage(for: source)
@@ -78,8 +107,10 @@ public actor Engine {
                 // Keep what the ledger already knows; the next scan tries again.
             }
         }
-        if let problem = currentSourceProblem {
-            for destination in destinations { statuses[destination.id] = .needsAttention(problem) }
+        if currentSourceProblem != nil {
+            for destination in destinations {
+                publish(statuses[destination.id] ?? .waiting(lastSeen: lastSeen[destination.id]), for: destination.id)
+            }
         }
     }
 
@@ -87,27 +118,42 @@ public actor Engine {
 
     /// One pass over every destination. `full` also re-checks that every copied file is
     /// still at the destination and queues missing ones again. A call made while a run is
-    /// in progress returns at once, so there is never more than one file copying.
+    /// going returns at once, so there is never more than one file copying; if it asked for
+    /// a full run, one is done when the current run finishes.
     public func runOnce(full: Bool) async {
-        guard !running else { return }
+        guard !running else {
+            if full { fullRequested = true }
+            return
+        }
         running = true
         stopRequested = false
         defer { running = false }
 
-        for destination in destinations {
-            if stopRequested { break }
-            let status = await run(destination, full: full)
-            if case .needsAttention = status {
-                statuses[destination.id] = status
-            } else {
-                statuses[destination.id] = currentSourceProblem.map(ArchiveStatus.needsAttention) ?? status
+        var full = full || fullRequested
+        fullRequested = false
+        while true {
+            for destination in destinations {
+                if stopRequested { break }
+                publish(await run(destination, full: full), for: destination.id)
             }
+            guard fullRequested, !stopRequested else { break }
+            fullRequested = false
+            full = true
         }
     }
 
     /// Lets the current file finish, then stops the run.
     public func stop() {
         stopRequested = true
+    }
+
+    /// Every status goes through here, so a source that needs attention stays visible.
+    private func publish(_ status: ArchiveStatus, for destination: DestinationID) {
+        if case .needsAttention = status {
+            statuses[destination] = status
+        } else {
+            statuses[destination] = currentSourceProblem.map(ArchiveStatus.needsAttention) ?? status
+        }
     }
 
     private func run(_ destination: Destination, full: Bool) async -> ArchiveStatus {
@@ -131,10 +177,11 @@ public actor Engine {
             // A leftover temp file is harmless; carry on copying.
         }
 
-        if full, !requeueMissing(for: destination.id, root: root) {
+        if full, await !requeueMissing(for: destination, root: root) {
             return .waiting(lastSeen: lastSeen[destination.id])
         }
 
+        progress[destination.id] = nil
         var skipped: Set<ItemKey> = []
         var failuresInARow = 0
         while !stopRequested {
@@ -150,11 +197,11 @@ public actor Engine {
             for item in batch {
                 if stopRequested { break }
                 if let paused = checkDisk() { return paused }
-                statuses[destination.id] = copyingStatus(for: destination.id)
+                publish(progressStatus(for: destination.id), for: destination.id)
                 switch await copy(item, to: destination.id, with: writer) {
                 case .copied:
                     failuresInARow = 0
-                case .skipped:
+                case .skipped, .notRecorded:
                     skipped.insert(ItemKey(item))
                 case .failed(let error):
                     skipped.insert(ItemKey(item))
@@ -182,7 +229,7 @@ public actor Engine {
     /// Copies one item. It stays pending unless the copy fully succeeds.
     private func copy(_ item: SourceItem, to destination: DestinationID,
                       with writer: SafeWriter) async -> Outcome {
-        guard let index = sources.firstIndex(where: { $0.kinds.contains(item.kind) }) else { return .skipped }
+        guard let index = sources.firstIndex(where: { $0.scope == item.scope }) else { return .skipped }
         let source = sources[index]
         let relativePath: String
         do {
@@ -199,9 +246,14 @@ public actor Engine {
                 try await source.export(item, to: url)
             }
             let finished = now()
-            try ledger.markCopied(item, to: destination, result: result, at: finished)
+            lastSeen[destination] = finished
             recordRate(bytes: result.size, seconds: finished.timeIntervalSince(started))
-            outcome = .copied
+            do {
+                try ledger.markCopied(item, to: destination, result: result, at: finished)
+                outcome = .copied
+            } catch {
+                outcome = .notRecorded
+            }
         } catch WriteError.destinationGone {
             outcome = .destinationGone
         } catch SourceError.accessDenied {
@@ -242,17 +294,28 @@ public actor Engine {
         return try ledger.assignedPath(for: item.id, kind: item.kind) ?? claimed
     }
 
-    /// Queues copies whose file is missing at the destination. Returns false if the
-    /// destination disappeared while checking (nothing is queued from then on).
-    private func requeueMissing(for destination: DestinationID, root: URL) -> Bool {
-        guard let copies = try? ledger.auditCandidates(for: destination, limit: Int.max) else { return true }
-        let fm = FileManager.default
-        for copy in copies where !fm.fileExists(atPath: root.appendingPathComponent(copy.relativePath).path) {
-            var isDirectory: ObjCBool = false
-            guard fm.fileExists(atPath: root.path, isDirectory: &isDirectory), isDirectory.boolValue else {
-                return false
+    /// Queues copies whose file is plainly missing (ENOENT) at the destination. Any other
+    /// error stops the check, and the resolver is asked whether the destination is still
+    /// there. Returns false if it is gone.
+    private func requeueMissing(for destination: Destination, root: URL) async -> Bool {
+        guard let copies = try? ledger.auditCandidates(for: destination.id, limit: Int.max) else { return true }
+        var start = 0
+        while start < copies.count {
+            if stopRequested { return true }
+            for copy in copies[start..<min(start + Self.checkChunk, copies.count)] {
+                let exists: Bool
+                do {
+                    exists = try fileExists(root.appendingPathComponent(copy.relativePath))
+                } catch {
+                    if case .success = await resolver.resolve(destination) { return true }
+                    return false
+                }
+                if !exists {
+                    try? ledger.markAudited(relativePath: copy.relativePath, for: destination.id, ok: false, at: now())
+                }
             }
-            try? ledger.markAudited(relativePath: copy.relativePath, for: destination, ok: false, at: now())
+            start += Self.checkChunk
+            await Task.yield()
         }
         return true
     }
@@ -269,6 +332,17 @@ public actor Engine {
         }
         pausedForDisk = false
         return nil
+    }
+
+    /// The copying status, from the ledger at most once per `progressInterval`.
+    private func progressStatus(for destination: DestinationID) -> ArchiveStatus {
+        let time = now()
+        if let last = progress[destination], time.timeIntervalSince(last.at) < Self.progressInterval {
+            return last.status
+        }
+        let status = copyingStatus(for: destination)
+        progress[destination] = (at: time, status: status)
+        return status
     }
 
     private func copyingStatus(for destination: DestinationID) -> ArchiveStatus {

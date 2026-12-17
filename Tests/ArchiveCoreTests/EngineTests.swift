@@ -1,12 +1,14 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import ArchiveCore
 
 private let gb: Int64 = 1_000_000_000
 private let t0 = utc("2026-12-17T09:00:00Z")
 
-private func item(_ id: String, daysOld: Int, size: Int64 = 10, kind: ItemKind = .photo) -> SourceItem {
-    SourceItem(id: id, kind: kind, name: "\(id).jpg", group: nil,
+private func item(_ id: String, daysOld: Int, size: Int64 = 10, kind: ItemKind = .photo,
+                  scope: String = "photos") -> SourceItem {
+    SourceItem(id: id, kind: kind, scope: scope, name: "\(id).jpg", group: nil,
                date: t0.addingTimeInterval(Double(-daysOld) * 86_400), size: size, fingerprint: "f-\(id)")
 }
 
@@ -17,6 +19,15 @@ private func threeItems() -> [SourceItem] {
 
 private func path(_ item: SourceItem) -> String { Paths.relativePath(for: item, folderName: nil) }
 
+/// Makes every later insert into the ledger's copies table fail, through a second connection.
+private func breakCopiesTable(at file: URL) throws {
+    var db: OpaquePointer?
+    guard sqlite3_open(file.path, &db) == SQLITE_OK else { throw POSIXError(.EIO) }
+    defer { sqlite3_close(db) }
+    let sql = "CREATE TRIGGER fail_copies BEFORE INSERT ON copies BEGIN SELECT RAISE(ABORT, 'broken'); END;"
+    guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw POSIXError(.EIO) }
+}
+
 private struct Rig {
     let root: URL
     let ledger: Ledger
@@ -24,6 +35,8 @@ private struct Rig {
     let resolver: FakeResolver
     let disk: FakeDisk
     let clock = Locked(t0)
+    /// When set, the engine's existence check throws ETIMEDOUT, as on a NAS that just dropped.
+    let statFails = Locked(false)
     let destination = Destination(id: "D", name: "Synology", bookmark: Data())
     let engine: Engine
 
@@ -36,7 +49,11 @@ private struct Rig {
         resolver = FakeResolver(.success(root))
         disk = FakeDisk(free)
         engine = Engine(ledger: ledger, sources: [source] + extra, destinations: [destination],
-                        resolver: resolver, disk: disk, now: { [clock] in clock.get() })
+                        resolver: resolver, disk: disk, now: { [clock] in clock.get() },
+                        fileExists: { [statFails] url in
+                            if statFails.get() { throw POSIXError(.ETIMEDOUT) }
+                            return try Engine.fileExists(url)
+                        })
     }
 
     func exists(_ relativePath: String) -> Bool {
@@ -153,7 +170,7 @@ private struct Rig {
     }
 
     @Test func emptyPhotoSizeIsNotChecked() async throws {
-        let shared = SourceItem(id: "s", kind: .sharedPhoto, name: "s.jpg", group: "Trip",
+        let shared = SourceItem(id: "s", kind: .sharedPhoto, scope: "photos", name: "s.jpg", group: "Trip",
                                 date: t0, size: 0, fingerprint: "f")
         let rig = try Rig(items: [])
         defer { rig.cleanUp() }
@@ -203,7 +220,7 @@ private struct Rig {
     }
 
     @Test func otherSourceAccessDeniedNamesTheFolder() async throws {
-        let folder = FakeSource(kinds: [.folderFile], folderName: "Scans")
+        let folder = FakeSource(kinds: [.folderFile], folderName: "Scans", scope: "folder:Scans")
         folder.scanError.set(SourceError.accessDenied("Scans"))
         let rig = try Rig(items: threeItems(), sources: [folder])
         defer { rig.cleanUp() }
@@ -215,7 +232,8 @@ private struct Rig {
     }
 
     @Test func failedScanDoesNotMarkItemsRemoved() async throws {
-        let drive = FakeSource(kinds: [.driveFile], items: [item("d", daysOld: 5, kind: .driveFile)])
+        let drive = FakeSource(kinds: [.driveFile], scope: "drive",
+                               items: [item("d", daysOld: 5, kind: .driveFile, scope: "drive")])
         let rig = try Rig(items: threeItems(), sources: [drive])
         defer { rig.cleanUp() }
         await rig.engine.scanAll()
@@ -294,8 +312,8 @@ private struct Rig {
     }
 
     @Test func sameNameGetsANumberedPath() async throws {
-        let one = SourceItem(id: "x1", kind: .photo, name: "IMG.jpg", group: nil, date: t0, size: 10, fingerprint: "1")
-        let two = SourceItem(id: "x2", kind: .photo, name: "IMG.jpg", group: nil, date: t0, size: 10, fingerprint: "2")
+        let one = SourceItem(id: "x1", kind: .photo, scope: "photos", name: "IMG.jpg", group: nil, date: t0, size: 10, fingerprint: "1")
+        let two = SourceItem(id: "x2", kind: .photo, scope: "photos", name: "IMG.jpg", group: nil, date: t0, size: 10, fingerprint: "2")
         let rig = try Rig(items: [one, two])
         defer { rig.cleanUp() }
         await rig.engine.scanAll()
@@ -370,5 +388,168 @@ private struct Rig {
         await restarted.scanAll()
         await restarted.runOnce(full: false)
         #expect(await restarted.statuses[rig.destination.id] == .caughtUp(lastCopy: t0))
+    }
+
+    @Test func attentionStaysVisibleDuringARun() async throws {
+        let folder = FakeSource(kinds: [.folderFile], folderName: "Scans", scope: "folder:Scans")
+        folder.scanError.set(SourceError.accessDenied("Scans"))
+        let rig = try Rig(items: threeItems(), sources: [folder])
+        defer { rig.cleanUp() }
+        let engine = rig.engine, id = rig.destination.id
+        let seen = Locked<[ArchiveStatus?]>([])
+        rig.source.duringExport.set { _ in
+            let status = await engine.statuses[id]
+            seen.update { $0.append(status) }
+        }
+        await engine.scanAll()
+        await engine.runOnce(full: false)
+        #expect(seen.get() == Array(repeating: .needsAttention("Can't read Scans."), count: 3))
+    }
+
+    @Test func fullCheckDoesNotRequeueWhenNASDrops() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        try FileManager.default.removeItem(at: rig.root.appendingPathComponent(path(threeItems()[0])))
+
+        // Present when the run starts, gone when asked again; every stat times out.
+        let calls = Locked(0)
+        let root = rig.root
+        let dropping = ClosureResolver {
+            calls.update { n -> Int in n += 1; return n } == 1 ? .success(root) : .failure(.away)
+        }
+        let engine = Engine(ledger: rig.ledger, sources: [rig.source], destinations: [rig.destination],
+                            resolver: dropping, disk: rig.disk, now: { t0 },
+                            fileExists: { _ in throw POSIXError(.ETIMEDOUT) })
+        await engine.runOnce(full: true)
+        #expect(await engine.statuses[rig.destination.id] == .waiting(lastSeen: t0))
+        #expect(try rig.ledger.stats(for: rig.destination.id).pending == 0)
+        #expect(rig.source.exported.get() == ["a", "b", "c"])
+    }
+
+    @Test func fullCheckGoesOnWhenStatFailsButNASIsThere() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        rig.statFails.set(true)
+        rig.source.items.update { $0.append(item("d", daysOld: 0)) }
+        rig.clock.set(t0.addingTimeInterval(60))
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: true)
+        // The check stopped, nothing was re-queued, and copying carried on.
+        #expect(rig.source.exported.get() == ["a", "b", "c", "d"])
+        #expect(await rig.status() == .caughtUp(lastCopy: t0.addingTimeInterval(60)))
+    }
+
+    @Test func itemsRouteToTheirOwnFolderSource() async throws {
+        let a = FakeSource(kinds: [.folderFile], folderName: "A", scope: "folder:A",
+                           items: [item("a1", daysOld: 1, kind: .folderFile, scope: "folder:A")])
+        let b = FakeSource(kinds: [.folderFile], folderName: "B", scope: "folder:B",
+                           items: [item("b1", daysOld: 2, kind: .folderFile, scope: "folder:B")])
+        let rig = try Rig(items: [], sources: [a, b])
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(a.exported.get() == ["a1"])
+        #expect(b.exported.get() == ["b1"])
+        #expect(b.released.get() == ["b1"])
+        #expect(rig.exists("Folders/A/a1.jpg"))
+        #expect(rig.exists("Folders/B/b1.jpg"))
+        #expect(try rig.ledger.stats(for: rig.destination.id).removedAtSource == 0)
+    }
+
+    @Test func lastSeenMovesWithEachCopy() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        let clock = rig.clock
+        rig.source.duringExport.set { _ in clock.update { $0 = $0.addingTimeInterval(10) } }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.engine.lastSeen[rig.destination.id] == t0.addingTimeInterval(30))
+    }
+
+    @Test func ledgerFailureIsNotAFullDestination() async throws {
+        let items = (1...6).map { item("i\($0)", daysOld: $0) }
+        let rig = try Rig(items: [])
+        defer { rig.cleanUp() }
+        let file = rig.root.deletingLastPathComponent().appendingPathComponent("ledger-\(UUID().uuidString).sqlite")
+        defer { for suffix in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: file.path + suffix) } }
+        let ledger = try Ledger(url: file)
+        try breakCopiesTable(at: file)
+        let source = FakeSource(items: items)
+        let engine = Engine(ledger: ledger, sources: [source], destinations: [rig.destination],
+                            resolver: rig.resolver, disk: rig.disk, now: { t0 })
+        await engine.scanAll()
+        await engine.runOnce(full: false)
+        #expect(source.exported.get().count == 6)
+        if case .needsAttention = await engine.statuses[rig.destination.id] {
+            Issue.record("ledger failures must not read as a full destination")
+        }
+        #expect(try ledger.stats(for: rig.destination.id).pending == 6)
+    }
+
+    @Test func overlappingScansReturnAtOnce() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        let gate = Locked(0)
+        rig.source.scanDelay.set(.milliseconds(30))
+        rig.source.onScan.set { gate.update { $0 += 1 } }
+        async let one: Void = rig.engine.scanAll()
+        async let two: Void = rig.engine.scanAll()
+        _ = await (one, two)
+        #expect(gate.get() == 1)
+    }
+
+    @Test func fullRunAskedForDuringARunIsDoneAfterIt() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        let engine = rig.engine
+        await engine.scanAll()
+        await engine.runOnce(full: false)
+        try FileManager.default.removeItem(at: rig.root.appendingPathComponent(path(item("a", daysOld: 1))))
+        rig.source.items.update { $0.append(item("d", daysOld: 0)) }
+        rig.clock.set(t0.addingTimeInterval(60))
+        await engine.scanAll()
+        rig.source.duringExport.set { item in
+            if item.id == "d" { await engine.runOnce(full: true) }
+        }
+        await engine.runOnce(full: false)
+        #expect(rig.source.exported.get() == ["a", "b", "c", "d", "a"])
+        #expect(rig.exists(path(item("a", daysOld: 1))))
+    }
+
+    @Test func etaFromRecentRate() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        let engine = rig.engine, id = rig.destination.id, clock = rig.clock
+        let seen = Locked<[String: ArchiveStatus?]>([:])
+        rig.source.duringExport.set { item in
+            let status = await engine.statuses[id]
+            seen.update { $0[item.id] = status }
+            clock.update { $0 = $0.addingTimeInterval(2) }   // each 10-byte file takes 2 s
+        }
+        await engine.scanAll()
+        await engine.runOnce(full: false)
+        #expect(seen.get()["a"] == .copying(remaining: 3, eta: nil))
+        // 10 bytes in 2 s is 5 bytes/s; b and c are 20 bytes.
+        #expect(seen.get()["b"] == .copying(remaining: 2, eta: 4))
+        #expect(seen.get()["c"] == .copying(remaining: 1, eta: 2))
+    }
+
+    @Test func statsRefreshAtMostOncePerSecond() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        let engine = rig.engine, id = rig.destination.id
+        let seen = Locked<[ArchiveStatus?]>([])
+        rig.source.duringExport.set { _ in
+            let status = await engine.statuses[id]
+            seen.update { $0.append(status) }
+        }
+        await engine.scanAll()
+        await engine.runOnce(full: false)
+        // The clock never moves, so the first count is shown throughout.
+        #expect(seen.get() == Array(repeating: .copying(remaining: 3, eta: nil), count: 3))
     }
 }

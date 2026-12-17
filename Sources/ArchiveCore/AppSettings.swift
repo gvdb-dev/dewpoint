@@ -1,0 +1,101 @@
+import Foundation
+
+/// A folder the user picked to copy from: iCloud Drive, or another folder on the Mac.
+public struct SourceFolder: Codable, Equatable, Identifiable, Sendable {
+    public let id: String
+    /// For another folder, the name it goes by in the archive and in its scope. Set once
+    /// (see `FolderRules.uniqueName`) and never changed.
+    public let name: String
+    /// Security-scoped bookmark to the folder.
+    public var bookmark: Data
+    public var isOn: Bool
+
+    public init(id: String, name: String, bookmark: Data, isOn: Bool) {
+        self.id = id
+        self.name = name
+        self.bookmark = bookmark
+        self.isOn = isOn
+    }
+}
+
+/// Everything the user set, and what the app remembers between launches.
+public struct AppSettings: Codable, Sendable {
+    public var setupDone = false
+    public var photosOn = true
+    public var sharedAlbumsOn = true
+    public var drive: SourceFolder?
+    public var driveOn = true
+    public var folders: [SourceFolder] = []
+    /// Every name another folder has had, so a new folder never shares a folder in the archive.
+    public var usedFolderNames: [String] = []
+    public var destinations: [Destination] = []
+    public var destinationsAdded: [DestinationID: Date] = [:]
+    /// The path each destination and source folder had when it was picked, by its id, so a
+    /// new pick can be checked against it without reaching a NAS that may be switched off.
+    public var pickedPaths: [String: String] = [:]
+    /// When each destination was last there, kept across launches.
+    public var lastSeen: [DestinationID: Date] = [:]
+    /// When a "not seen" reminder was last sent for each destination.
+    public var lastReminded: [DestinationID: Date] = [:]
+    public var schedule: RunSchedule = .hourly
+    public var reminderDays = 7
+    public var diskFloorGB = 20
+    /// When the last run started.
+    public var lastRun: Date?
+
+    public init() {}
+
+    public var diskFloorBytes: Int64 { Int64(diskFloorGB) * 1_000_000_000 }
+
+    /// The scopes of the sources copied from, in the order the engine is given them.
+    public func activeScopes(isPro: Bool) -> [String] {
+        var scopes: [String] = []
+        if photosOn { scopes.append("photos") }
+        if driveOn, drive != nil { scopes.append("drive") }
+        for folder in ProLimits.usableFolders(folders, isPro: isPro) where folder.isOn {
+            scopes.append("folder:\(folder.name)")
+        }
+        return scopes
+    }
+
+    /// Scopes of sources that are off, taken out or not usable without Pro. Their items
+    /// are marked removed in the ledger, so they are not pending, nor listed as problems
+    /// ("Its source is no longer set up"); turning the source on again brings them back.
+    public func inactiveScopes(isPro: Bool) -> [String] {
+        let active = Set(activeScopes(isPro: isPro))
+        var all = ["photos", "drive"]
+        for name in folders.map(\.name) + usedFolderNames where !all.contains("folder:\(name)") {
+            all.append("folder:\(name)")
+        }
+        return all.filter { !active.contains($0) }
+    }
+
+    // MARK: Codable
+
+    private enum CodingKeys: String, CodingKey {
+        case setupDone, photosOn, sharedAlbumsOn, drive, driveOn, folders, usedFolderNames, destinations,
+             destinationsAdded, pickedPaths, lastSeen, lastReminded, schedule, reminderDays, diskFloorGB, lastRun
+    }
+
+    /// Missing keys take their defaults, so a file from an older version keeps its setup.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = AppSettings()
+        setupDone = try c.decodeIfPresent(Bool.self, forKey: .setupDone) ?? d.setupDone
+        photosOn = try c.decodeIfPresent(Bool.self, forKey: .photosOn) ?? d.photosOn
+        sharedAlbumsOn = try c.decodeIfPresent(Bool.self, forKey: .sharedAlbumsOn) ?? d.sharedAlbumsOn
+        drive = try c.decodeIfPresent(SourceFolder.self, forKey: .drive)
+        driveOn = try c.decodeIfPresent(Bool.self, forKey: .driveOn) ?? d.driveOn
+        folders = try c.decodeIfPresent([SourceFolder].self, forKey: .folders) ?? d.folders
+        usedFolderNames = try c.decodeIfPresent([String].self, forKey: .usedFolderNames) ?? d.usedFolderNames
+        destinations = try c.decodeIfPresent([Destination].self, forKey: .destinations) ?? d.destinations
+        destinationsAdded = try c.decodeIfPresent([DestinationID: Date].self, forKey: .destinationsAdded) ?? d.destinationsAdded
+        pickedPaths = try c.decodeIfPresent([String: String].self, forKey: .pickedPaths) ?? d.pickedPaths
+        lastSeen = try c.decodeIfPresent([DestinationID: Date].self, forKey: .lastSeen) ?? d.lastSeen
+        lastReminded = try c.decodeIfPresent([DestinationID: Date].self, forKey: .lastReminded) ?? d.lastReminded
+        schedule = try c.decodeIfPresent(RunSchedule.self, forKey: .schedule) ?? d.schedule
+        reminderDays = try c.decodeIfPresent(Int.self, forKey: .reminderDays) ?? d.reminderDays
+        diskFloorGB = try c.decodeIfPresent(Int.self, forKey: .diskFloorGB) ?? d.diskFloorGB
+        lastRun = try c.decodeIfPresent(Date.self, forKey: .lastRun)
+    }
+}

@@ -63,6 +63,9 @@ private struct Rig {
     let destination = Destination(id: "D", name: "Synology", bookmark: Data())
     let engine: Engine
 
+    /// Every line the engine logs, in order.
+    let logged = Locked<[String]>([])
+
     init(items: [SourceItem], sources extra: [any Source] = [], free: Int64 = 100 * gb) throws {
         root = FileManager.default.temporaryDirectory
             .appendingPathComponent("engine-\(UUID().uuidString)", isDirectory: true)
@@ -76,7 +79,8 @@ private struct Rig {
                         fileExists: { [statFails] url in
                             if statFails.get() { throw POSIXError(.ETIMEDOUT) }
                             return try Engine.fileExists(url)
-                        })
+                        },
+                        log: { [logged] line in logged.update { $0.append(line) } })
     }
 
     func exists(_ relativePath: String) -> Bool {
@@ -1177,7 +1181,9 @@ private struct Rig {
         await rig.engine.runOnce(full: false)
         #expect(await rig.status() == .caughtUp(lastCopy: t0))
         let error = await rig.engine.reports[rig.destination.id]?.checksumsError
-        #expect(error?.hasPrefix("Couldn't write SHA256SUMS: ") == true)
+        // The reason alone: the menu puts it in its own words.
+        #expect(error?.isEmpty == false)
+        #expect(error?.contains("SHA256SUMS") == false)
 
         try FileManager.default.removeItem(at: rig.root.appendingPathComponent("SHA256SUMS"))
         await rig.engine.runOnce(full: false)
@@ -1223,6 +1229,84 @@ private struct Rig {
         await rig.engine.runOnce(full: false)
         #expect(await rig.status() == .needsAttention("Photos access is off. Turn it on in System Settings."))
         #expect(try rig.ledger.problems(for: rig.destination.id).isEmpty)
+    }
+
+    // MARK: Log
+
+    @Test func logSaysWhatWasCopiedAndChecked() async throws {
+        let rig = try Rig(items: [item("a", daysOld: 1)])
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        let lines = rig.logged.get()
+        let copied = lines.filter { $0.hasPrefix("Copied to Synology: Photos/") }
+        #expect(copied.count == 1)
+        #expect(copied.first?.contains("10 bytes") == true)
+        #expect(copied.first?.contains("matched on reading back") == true)
+        #expect(lines.contains("Synology: Copying, 1 left"))
+        #expect(lines.last == "Synology: Caught up. Safe to switch off.")
+    }
+
+    @Test func logSaysWhenACopyDidNotMatch() async throws {
+        let rig = try Rig(items: [item("a", daysOld: 1)])
+        defer { rig.cleanUp() }
+        await rig.engine.setBeforeReadBack { url in try flipFirstByte(url) }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        let mismatches = rig.logged.get().filter { $0.hasPrefix("Didn't match on reading back from Synology: ") }
+        #expect(mismatches.count == 2)
+    }
+
+    @Test func logSaysWhyAnItemWasSkipped() async throws {
+        let rig = try Rig(items: [item("a", daysOld: 1)])
+        defer { rig.cleanUp() }
+        rig.source.shortWrites.set(["a"])
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(rig.logged.get().contains("Not copied to Synology: a.jpg: Changed at the source while it was being copied."))
+    }
+
+    @Test func logSaysWhatTheAuditFound() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        rig.clock.set(t0.addingTimeInterval(31 * 86_400))
+        try Data("damaged".utf8).write(to: rig.root.appendingPathComponent(path(threeItems()[0])))
+        await rig.engine.runOnce(full: false)
+        #expect(rig.logged.get().contains("Checked 3 copies at Synology: 1 bad, 0 unreadable"))
+    }
+
+    @Test func logSaysWhenTheDestinationIsAway() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        rig.resolver.result.set(.failure(.away))
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        await rig.engine.runOnce(full: false)
+        // Logged once, when it changes.
+        #expect(rig.logged.get() == ["Synology: Waiting for Synology, not seen yet"])
+    }
+
+    @Test func unreadableSourceIsLoggedOnceNotPerItem() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        rig.source.beforeExport.set { _ in throw SourceError.accessDenied("Photos") }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        let lines = rig.logged.get()
+        #expect(lines.filter { $0.hasPrefix("Not copied") }.isEmpty)
+        #expect(lines.last == "Synology: Photos access is off. Turn it on in System Settings.")
+    }
+
+    @Test func reportsCanBeReadBeforeAnyRun() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        try rig.ledger.recordScan(threeItems(), scope: "photos", at: t0)
+        #expect(await rig.engine.reports[rig.destination.id] == nil)
+        await rig.engine.refreshReports()
+        let report = await rig.engine.reports[rig.destination.id]
+        #expect(report?.scopeCounts == [ScopeCount(scope: "photos", total: 3, verified: 0)])
     }
 }
 /// Resolves each destination to its own folder.

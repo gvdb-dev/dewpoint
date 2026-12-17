@@ -1,0 +1,103 @@
+import Foundation
+
+/// What the menu bar icon shows, for all destinations together.
+public enum OverallState: Equatable, Sendable {
+    /// No destination yet.
+    case notSetUp
+    /// Every destination that is there is caught up.
+    case caughtUp
+    case copying
+    /// Nothing is there, a destination has not been checked yet, or copying is paused.
+    case waiting
+    case needsAttention
+}
+
+/// The words the menu uses. English, and the same on every Mac whatever its region.
+public enum StatusWords {
+    public static let caughtUp = "Caught up. Safe to switch off."
+
+    /// One destination's status. `lastSeen` is when the app last saw the destination, which
+    /// it remembers across launches; the later of it and the status's own date is shown.
+    public static func text(_ status: ArchiveStatus, destination: String, lastSeen: Date? = nil, now: Date) -> String {
+        switch status {
+        case .caughtUp:
+            return caughtUp
+        case let .copying(remaining, eta):
+            guard remaining > 0 else { return "Copying" }
+            let left = "Copying, \(ScopeCount.grouped(remaining)) left"
+            return eta.map { "\(left), \(timeLeft($0))" } ?? left
+        case let .waiting(seen):
+            let latest = [seen, lastSeen].compactMap { $0 }.max()
+            guard let latest else { return "Waiting for \(destination), not seen yet" }
+            return "Waiting for \(destination), last seen \(ago(latest, now: now))"
+        case let .pausedLowDisk(free):
+            let gigabytes = free / 1_000_000_000
+            return gigabytes < 1 ? "Paused: Mac has under 1 GB free" : "Paused: Mac has \(gigabytes) GB free"
+        case let .needsAttention(text):
+            return text
+        }
+    }
+
+    /// "about 20 min", "about 5 hours", "about 3 days".
+    public static func timeLeft(_ seconds: TimeInterval) -> String {
+        let minutes = max(1, Int((seconds / 60).rounded(.up)))
+        if minutes < 60 { return "about \(minutes) min" }
+        let hours = Int(seconds / 3600)
+        if hours < 48 { return hours == 1 ? "about 1 hour" : "about \(hours) hours" }
+        return "about \(Int(seconds / 86_400)) days"
+    }
+
+    /// "just now", "5 min ago", "2 hours ago", "3 days ago".
+    public static func ago(_ date: Date, now: Date) -> String {
+        let seconds = now.timeIntervalSince(date)
+        if seconds < 60 { return "just now" }
+        if seconds < 3600 { return "\(Int(seconds / 60)) min ago" }
+        if seconds < 86_400 {
+            let hours = Int(seconds / 3600)
+            return hours == 1 ? "1 hour ago" : "\(hours) hours ago"
+        }
+        let days = Int(seconds / 86_400)
+        return days == 1 ? "1 day ago" : "\(days) days ago"
+    }
+
+    /// What a source scope is called in the menu.
+    public static func scopeName(_ scope: String) -> String {
+        if scope == "photos" { return "Photos" }
+        if scope == "drive" { return "iCloud Drive" }
+        if scope.hasPrefix("folder:") { return String(scope.dropFirst("folder:".count)) }
+        return scope
+    }
+
+    public static func problems(_ count: Int) -> String {
+        count == 1 ? "1 problem" : "\(ScopeCount.grouped(count)) problems"
+    }
+
+    public static func auditDue(_ count: Int) -> String {
+        count == 1 ? "1 copy due a re-check" : "\(ScopeCount.grouped(count)) copies due a re-check"
+    }
+
+    public static func checksumsError(_ reason: String) -> String {
+        "Checksum file couldn't be written: \(reason)"
+    }
+
+    /// Attention first (also for any listed problem), then copying; caught up only when
+    /// every destination that is there is caught up and the rest are away.
+    public static func overall(_ statuses: [ArchiveStatus?], hasProblems: Bool) -> OverallState {
+        if statuses.isEmpty { return .notSetUp }
+        if hasProblems { return .needsAttention }
+        var anyCaughtUp = false
+        var allCaughtUpOrAway = true
+        var anyCopying = false
+        for status in statuses {
+            switch status {
+            case .needsAttention: return .needsAttention
+            case .copying: anyCopying = true; allCaughtUpOrAway = false
+            case .caughtUp: anyCaughtUp = true
+            case .waiting: break
+            case .pausedLowDisk, nil: allCaughtUpOrAway = false
+            }
+        }
+        if anyCopying { return .copying }
+        return anyCaughtUp && allCaughtUpOrAway ? .caughtUp : .waiting
+    }
+}

@@ -10,9 +10,16 @@ Requires macOS 15.
 
 ## Build
 
-    swift build
+    Scripts/build-app.sh
 
-The menu bar app is the `ArchiveApp` executable target; the path and copy rules live in `ArchiveCore`.
+builds the sandboxed menu bar app at `build/DewPoint.app` (needs Xcode and `brew install xcodegen`).
+Add `release` for a release build; debug builds have Run Now and Open Log buttons in the menu.
+
+`swift build` compiles everything without the sandbox. The app's code is in `Sources/ArchiveApp`;
+the rules (paths, ledger, verified copies, status words, schedule) live in `ArchiveCore` and are tested.
+
+The app writes a log of every status change, copy, check and audit to
+`~/Library/Containers/app.gvdb.DewPoint/Data/Documents/dewpoint.log`.
 
 ## Licence
 

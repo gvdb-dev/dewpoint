@@ -430,6 +430,27 @@ public final class Ledger: @unchecked Sendable {
         }
     }
 
+    // MARK: Backups
+
+    /// Writes a consistent copy of the whole ledger to `url`, which must not exist yet.
+    public func backUp(to url: URL) throws {
+        try queue.sync {
+            try run("VACUUM INTO ?", [.text(url.path)])
+        }
+    }
+
+    /// True if the file at `url` opens as SQLite and passes its integrity check. Read only.
+    public static func isIntact(_ url: URL) -> Bool {
+        var handle: OpaquePointer?
+        defer { sqlite3_close(handle) }
+        guard sqlite3_open_v2(url.path, &handle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let handle else { return false }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, "PRAGMA integrity_check", -1, &stmt, nil) == SQLITE_OK, let stmt else { return false }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW, let text = sqlite3_column_text(stmt, 0) else { return false }
+        return String(cString: text) == "ok"
+    }
+
     // MARK: SQLite plumbing (call only on the queue, or during init)
 
     private enum Bind {

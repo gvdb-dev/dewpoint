@@ -1,0 +1,64 @@
+# The Xcode project for the sandboxed app. Generate it with
+#   xcodegen
+# (brew install xcodegen), or build with Scripts/build-app.sh. DewPoint.xcodeproj is not
+# kept in git: this file is. The code lives in the Swift package beside it; `swift test`
+# runs the tests.
+name: DewPoint
+options:
+  bundleIdPrefix: app.gvdb
+  deploymentTarget:
+    macOS: "15.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    DEVELOPMENT_TEAM: 5ZF26XH32Y
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_HARDENED_RUNTIME: YES
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+packages:
+  DewPoint:
+    path: .
+targets:
+  DewPoint:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources/ArchiveApp
+    dependencies:
+      - package: DewPoint
+        product: ArchiveCore
+      - package: DewPoint
+        product: ArchiveSources
+    info:
+      path: Xcode/Info.plist
+      properties:
+        CFBundleDisplayName: DewPoint
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSApplicationCategoryType: public.app-category.utilities
+        LSUIElement: true
+        NSHumanReadableCopyright: "© 2026 Guy van den Berg"
+        ITSAppUsesNonExemptEncryption: false
+        NSPhotoLibraryUsageDescription: "DewPoint copies your photo originals to your own NAS. It never changes or deletes anything in your library."
+    entitlements:
+      path: Xcode/DewPoint.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.files.bookmarks.app-scope: true
+        com.apple.security.files.user-selected.read-write: true
+        com.apple.security.network.client: true
+        com.apple.security.personal-information.photos-library: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.gvdb.DewPoint
+        PRODUCT_NAME: DewPoint
+schemes:
+  # The Swift package has schemes of its own, so the app's gets a name apart.
+  DewPoint App:
+    build:
+      targets:
+        DewPoint: all
+    archive:
+      config: Release

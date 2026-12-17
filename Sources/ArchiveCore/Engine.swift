@@ -34,6 +34,8 @@ public actor Engine {
     private let floor: Int64
     private let now: @Sendable () -> Date
     private let fileExists: @Sendable (URL) throws -> Bool
+    /// One line per status change, copy, failed check and audit, for the app's log.
+    private let log: (@Sendable (String) -> Void)?
 
     public private(set) var statuses: [DestinationID: ArchiveStatus] = [:]
     /// How complete each destination's copy is, refreshed after each scan and each run.
@@ -84,12 +86,14 @@ public actor Engine {
     }
 
     /// `fileExists` is used by the full re-check: it returns false only when the file is
-    /// plainly missing and throws for anything else (such as a network timeout).
+    /// plainly missing and throws for anything else (such as a network timeout). `log` is
+    /// handed a line of English for each status change, copy, failed check and audit.
     public init(ledger: Ledger, sources: [any Source], destinations: [Destination],
                 resolver: any DestinationResolver, disk: any DiskSpace,
                 floor: Int64 = 20_000_000_000,
                 now: @escaping @Sendable () -> Date = Date.init,
-                fileExists: @escaping @Sendable (URL) throws -> Bool = Engine.fileExists) {
+                fileExists: @escaping @Sendable (URL) throws -> Bool = Engine.fileExists,
+                log: (@Sendable (String) -> Void)? = nil) {
         self.ledger = ledger
         self.sources = sources
         self.destinations = destinations
@@ -98,6 +102,7 @@ public actor Engine {
         self.floor = floor
         self.now = now
         self.fileExists = fileExists
+        self.log = log
     }
 
     /// For tests: runs on each temp file just before it is read back.
@@ -218,15 +223,23 @@ public actor Engine {
         let auditor = Auditor(ledger: ledger, now: now)
         let bad: [String]
         do {
-            bad = try await auditor.run(destination: destination.id, root: root, reader: writer,
-                                        timeLimit: Self.auditSlice) { [weak self] in
+            let result = try await auditor.run(destination: destination.id, root: root, reader: writer,
+                                               timeLimit: Self.auditSlice) { [weak self] in
                 await self?.auditShouldStop() ?? true
-            }.bad
+            }
+            bad = result.bad
+            if result.checked > 0 || !result.bad.isEmpty || !result.unreadable.isEmpty {
+                log?("Checked \(result.checked) \(result.checked == 1 ? "copy" : "copies") at \(destination.name): "
+                     + "\(result.bad.count) bad, \(result.unreadable.count) unreadable")
+            }
+            for path in result.bad { log?("Bad copy at \(destination.name), copying it again: \(path)") }
+            for path in result.unreadable { log?("Couldn't read the copy at \(destination.name) to check it: \(path)") }
         } catch WriteError.cachingUnsupported {
             publish(Self.cachingUnsupportedStatus(destination), for: destination.id)
             return
         } catch {
             // Gone, or stopped: what was checked keeps its verdict, the rest stays due.
+            log?("Checking copies at \(destination.name) stopped: \(Self.shortReason(error))")
             return
         }
         if !bad.isEmpty, !stopRequested {
@@ -316,9 +329,16 @@ public actor Engine {
         } catch WriteError.destinationGone {
             return false
         } catch {
-            checksumsErrors[destination] = "Couldn't write \(Self.checksumsFile): \(Self.shortReason(error))"
+            checksumsErrors[destination] = Self.shortReason(error)
+            log?("Couldn't write \(Self.checksumsFile) at \(name(of: destination)): \(Self.shortReason(error))")
         }
         return true
+    }
+
+    /// Recounts what the menu shows beside each destination's status, from the ledger, so
+    /// it can be shown before the first run and after a problem is dismissed.
+    public func refreshReports() {
+        for destination in destinations { refreshReport(for: destination.id) }
     }
 
     /// Recounts what the menu shows beside a destination's status, from the ledger.
@@ -339,11 +359,32 @@ public actor Engine {
     /// Every status goes through here, so a source that needs attention stays visible.
     private func publish(_ status: ArchiveStatus, for destination: DestinationID) {
         ownStatuses[destination] = status
+        let previous = statuses[destination]
         if case .needsAttention = status {
             statuses[destination] = status
         } else {
             statuses[destination] = currentSourceProblem.map(ArchiveStatus.needsAttention) ?? status
         }
+        if let log, let current = statuses[destination], previous.map({ !Self.sameState($0, current) }) ?? true {
+            let name = name(of: destination)
+            log("\(name): \(StatusWords.text(current, destination: name, now: now()))")
+        }
+    }
+
+    /// Same kind of status (and for attention, the same text): progress alone is not a change.
+    private static func sameState(_ a: ArchiveStatus, _ b: ArchiveStatus) -> Bool {
+        switch (a, b) {
+        case (.caughtUp, .caughtUp), (.copying, .copying), (.waiting, .waiting), (.pausedLowDisk, .pausedLowDisk):
+            return true
+        case let (.needsAttention(x), .needsAttention(y)):
+            return x == y
+        default:
+            return false
+        }
+    }
+
+    private func name(of destination: DestinationID) -> String {
+        destinations.first { $0.id == destination }?.name ?? destination
     }
 
     private func run(_ destination: Destination, full: Bool) async -> ArchiveStatus {
@@ -438,6 +479,7 @@ public actor Engine {
     private func copy(_ item: SourceItem, to destination: DestinationID, with writer: SafeWriter,
                       verifyFailures: inout Int) async -> Outcome {
         guard let index = sources.firstIndex(where: { $0.scope == item.scope }) else {
+            log?("Not copied to \(name(of: destination)): \(item.name): Its source is no longer set up.")
             return .skipped("Its source is no longer set up.")
         }
         let source = sources[index]
@@ -445,6 +487,7 @@ public actor Engine {
         do {
             relativePath = try path(for: item, folderName: source.folderName)
         } catch {
+            log?("Not copied to \(name(of: destination)): \(item.name): Couldn't give it a name in the archive.")
             return .skipped("Couldn't give it a name in the archive.")
         }
 
@@ -477,9 +520,15 @@ public actor Engine {
             do {
                 try ledger.markCopied(item, to: destination, result: result, at: finished)
                 outcome = .copied
+                log?("Copied to \(name(of: destination)): \(result.relativePath), \(result.size) bytes, "
+                     + "SHA-256 \(result.sha256) matched on reading back"
+                     + (result.versionedPrevious.map { ", the earlier copy moved to \($0)" } ?? ""))
             } catch {
                 outcome = .notRecorded
+                log?("Copied to \(name(of: destination)) but couldn't record it, so it will be copied again: "
+                     + "\(result.relativePath): \(Self.shortReason(error))")
             }
+            return outcome
         } catch WriteError.destinationGone {
             outcome = .destinationGone
         } catch SourceError.accessDenied {
@@ -499,7 +548,28 @@ public actor Engine {
         } catch {
             outcome = .failed(error)
         }
+        logFailure(outcome, item, relativePath, destination)
         return outcome
+    }
+
+    private func logFailure(_ outcome: Outcome, _ item: SourceItem, _ relativePath: String, _ destination: DestinationID) {
+        guard let log else { return }
+        let name = name(of: destination)
+        switch outcome {
+        case .copied, .notRecorded, .skipped(nil):
+            // A source that can't be read is logged once, as the status it causes, not per item.
+            break
+        case .skipped(let reason?):
+            log("Not copied to \(name): \(item.name): \(reason)")
+        case .failed(let error):
+            log("Couldn't write to \(name): \(relativePath): \(Self.shortReason(error))")
+        case .verifyFailed:
+            log("Didn't match on reading back from \(name): \(relativePath)")
+        case .cachingUnsupported:
+            log("Couldn't read back from \(name) with caching off: \(relativePath)")
+        case .destinationGone:
+            log("Lost \(name) while copying \(relativePath)")
+        }
     }
 
     /// The item's permanent path: reused if assigned, otherwise the natural path made
@@ -553,6 +623,7 @@ public actor Engine {
                 for path in missing {
                     try? ledger.markAudited(relativePath: path, for: destination.id, ok: false,
                                             reason: Auditor.missingReason, at: now())
+                    log?("Missing at \(destination.name), copying it again: \(path)")
                 }
             }
             start += Self.checkChunk

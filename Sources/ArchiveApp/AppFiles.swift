@@ -15,6 +15,8 @@ enum AppFiles {
     static let ledgerBackups = support.appendingPathComponent("ledger-backups", isDirectory: true)
     static let settings = support.appendingPathComponent("settings.json")
     static let awakeClock = support.appendingPathComponent("awake.json")
+    /// Held locked while the app runs, so a second copy of it quits (see `InstanceLock`).
+    static let instanceLock = support.appendingPathComponent("running.lock")
 
     /// `Documents/dewpoint.log` in the container.
     static let log: URL = {

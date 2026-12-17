@@ -382,6 +382,21 @@ private struct Boom: Error {}
         #expect(partials(in: root).isEmpty)
     }
 
+    @Test func placingNeverReplacesAFileThatAppeared() throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let temp = root.appendingPathComponent("temp"), target = root.appendingPathComponent("target")
+        try Data("new".utf8).write(to: temp)
+        try Data("theirs".utf8).write(to: target)
+        #expect(try SafeWriter.moveExclusive(temp, to: target) == false)
+        #expect(try Data(contentsOf: target) == Data("theirs".utf8))
+        #expect(try Data(contentsOf: temp) == Data("new".utf8))
+        try FileManager.default.removeItem(at: target)
+        #expect(try SafeWriter.moveExclusive(temp, to: target) == true)
+        #expect(try Data(contentsOf: target) == Data("new".utf8))
+        #expect(!FileManager.default.fileExists(atPath: temp.path))
+    }
+
     @Test func cleanupRemovesOnlyPartials() throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }

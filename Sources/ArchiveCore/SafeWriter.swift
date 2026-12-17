@@ -173,8 +173,8 @@ public struct SafeWriter: Sendable {
     private func place(temp: URL, at target: URL, relativePath: String,
                        size: Int64, hash: String) throws -> WriteResult {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: target.path) else {
-            try fm.moveItem(at: temp, to: target)
+        // Only if nothing is there, also one that appeared a moment ago.
+        if try Self.moveExclusive(temp, to: target) {
             return WriteResult(relativePath: relativePath, size: size, sha256: hash, versionedPrevious: nil)
         }
 
@@ -188,13 +188,29 @@ public struct SafeWriter: Sendable {
         try fm.createDirectory(at: versionedURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try fm.moveItem(at: target, to: versionedURL)
         do {
-            try fm.moveItem(at: temp, to: target)
+            guard try Self.moveExclusive(temp, to: target) else {
+                throw WriteError.io("Another file appeared at \(relativePath) while it was being copied")
+            }
         } catch {
-            // Put the old file back so the archive is not left without it.
-            try? fm.moveItem(at: versionedURL, to: target)
+            // Put the old file back so the archive is not left without it (never over another).
+            _ = try? Self.moveExclusive(versionedURL, to: target)
             throw error
         }
         return WriteResult(relativePath: relativePath, size: size, sha256: hash, versionedPrevious: versioned)
+    }
+
+    /// Moves `source` to `target` only if nothing is at `target`, in one step where the
+    /// volume can (`RENAME_EXCL`); otherwise checks, then moves. Returns false, moving
+    /// nothing, if something is there.
+    static func moveExclusive(_ source: URL, to target: URL) throws -> Bool {
+        if renamex_np(source.path, target.path, UInt32(RENAME_EXCL)) == 0 { return true }
+        let code = errno
+        if code == EEXIST { return false }
+        guard code == ENOTSUP || code == EINVAL else { throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
+        // This volume can't rename exclusively. `moveItem` never replaces a file either.
+        if FileManager.default.fileExists(atPath: target.path) { return false }
+        try FileManager.default.moveItem(at: source, to: target)
+        return true
     }
 
     /// Two changes within the same second must not overwrite each other's old version.

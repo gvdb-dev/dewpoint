@@ -52,6 +52,8 @@ final class AppModel {
     let log: ActivityLog
     private let notifier = Notifier()
     private let ledger: Ledger?
+    /// Held while this copy of the app runs.
+    @ObservationIgnored private var instanceLock: InstanceLock?
     @ObservationIgnored private var engine: Engine?
     @ObservationIgnored private var resolver: BookmarkResolver!
     @ObservationIgnored private var sourceAccess: SourceAccess
@@ -92,6 +94,9 @@ final class AppModel {
         } else {
             do {
                 try AppFiles.createSupportDirectory()
+                // Before the ledger is opened: two copies must never copy at once.
+                guard let lock = try InstanceLock(url: AppFiles.instanceLock) else { Self.quitAsAlreadyRunning() }
+                instanceLock = lock
                 ledger = try Ledger(url: AppFiles.ledger)
             } catch {
                 ledger = nil
@@ -127,6 +132,16 @@ final class AppModel {
                 self.checkIfIdle()
             }
         }
+    }
+
+    /// Another copy of DewPoint holds the lock: say so and quit, touching nothing.
+    private static func quitAsAlreadyRunning() -> Never {
+        NSApplication.shared.activate()
+        let alert = NSAlert()
+        alert.messageText = "DewPoint is already running."
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+        exit(0)
     }
 
     // MARK: What the menu shows

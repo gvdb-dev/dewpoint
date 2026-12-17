@@ -19,16 +19,20 @@ enum DemoShots {
         return URL(fileURLWithPath: arguments[index + 1], isDirectory: true)
     }()
 
+    /// With `-demo-dark`, also draws every window alone, in dark and light, as `dark-*.png`
+    /// and `check-*.png`, for checking the look. They are not App Store screenshots.
+    static let checks = CommandLine.arguments.contains("-demo-dark")
+
     static func render(_ model: AppModel, to folder: URL) async {
         NSApp.appearance = NSAppearance(named: .aqua)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
 
         let popover = await capture(PopoverView(model: model))
-        // Settings' tabs are left out: their bar doesn't draw offscreen.
-        let sources = await capture(Form { SourcesSection(model: model) }.formStyle(.grouped).frame(width: 560))
-        let schedule = await capture(Form { ScheduleSection(model: model) }.formStyle(.grouped).frame(width: 560))
+        // Settings' tab bar is the window's own view, so it is drawn with each tab.
+        let sources = await capture(settings(model, .sources))
+        let schedule = await capture(settings(model, .schedule))
         model.showProblems(for: DemoState.synology)
-        let problems = await capture(ProblemsView(model: model).frame(width: 560, height: 300))
+        let problems = await capture(ProblemsView(model: model))
 
         save(MenuScene(title: "Every copy checked",
                        subtitle: "Your iCloud photos and files, copied to your own NAS. Each copy is read back and its SHA-256 matched before it counts.",
@@ -43,6 +47,40 @@ enum DemoShots {
         save(WindowScene(title: "Nothing goes quietly wrong",
                          subtitle: "Every copy is checked again every 30 days. One that doesn't match is named, and copied again.",
                          windowTitle: "Problems", content: problems), "4-problems", to: folder)
+
+        guard checks else { return }
+        for (appearance, prefix) in [(NSAppearance.Name.aqua, "check"), (.darkAqua, "dark")] {
+            NSApp.appearance = NSAppearance(named: appearance)
+            write(await capture(PopoverView(model: model)), "\(prefix)-panel", to: folder)
+            for tab in SettingsTab.allCases {
+                write(await capture(settings(model, tab)), "\(prefix)-settings-\(tab.rawValue)", to: folder)
+            }
+            write(await capture(ProblemsView(model: model)), "\(prefix)-problems", to: folder)
+            write(await capture(SetupSteps(model: model)), "\(prefix)-setup", to: folder)
+            write(await capture(ProOfferSample().frame(width: 552).padding(24)), "\(prefix)-pro-offer", to: folder)
+            model.showProblems(for: DemoState.backupDisk)
+            write(await capture(ProblemsView(model: model)), "\(prefix)-problems-empty", to: folder)
+            model.showProblems(for: DemoState.synology)
+        }
+        NSApp.appearance = NSAppearance(named: .aqua)
+    }
+
+    /// One tab of Settings with its tab bar, as the window shows it.
+    private static func settings(_ model: AppModel, _ tab: SettingsTab) -> some View {
+        VStack(spacing: 0) {
+            SettingsTabBar(selection: .constant(tab))
+            SettingsPage(model: model, tab: tab)
+        }
+    }
+
+    /// Writes one drawn view as it is, at twice its size.
+    private static func write(_ image: NSImage, _ name: String, to folder: URL) {
+        guard let rep = image.representations.first as? NSBitmapImageRep,
+              let png = rep.representation(using: .png, properties: [:]) else {
+            print("Couldn't draw \(name)")
+            return
+        }
+        try? png.write(to: folder.appendingPathComponent("\(name).png"))
     }
 
     /// Draws a view in an offscreen window, at twice its size.
@@ -59,6 +97,10 @@ enum DemoShots {
         window.makeKeyAndOrderFront(nil)
         // Lets SwiftUI lay out and run the views' tasks (the problems list loads in one).
         try? await Task.sleep(for: .seconds(1))
+        // Views that measure their content (a scrolled list) may have grown since.
+        host.frame.size = host.fittingSize
+        window.setContentSize(host.frame.size)
+        try? await Task.sleep(for: .milliseconds(300))
         host.layoutSubtreeIfNeeded()
         let size = host.bounds.size
         let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2),
@@ -86,6 +128,15 @@ enum DemoShots {
         } catch {
             print("Couldn't write \(name): \(error)")
         }
+    }
+}
+
+/// The Pro offer as a build that sells Pro shows it before it's bought (demo mode is Pro).
+private struct ProOfferSample: View {
+    var body: some View {
+        ProOffer(isPro: false, price: "US$4.99", restoring: false, notice: nil) {
+            Button("Buy DewPoint Pro, US$4.99…") {}
+        } restore: {}
     }
 }
 
@@ -265,12 +316,19 @@ private struct WindowScene: View {
                 Text(windowTitle).font(.system(size: 13, weight: .semibold)).foregroundStyle(.secondary)
             }
             .frame(width: content.size.width, height: 30)
-            .background(Color(nsColor: .windowBackgroundColor))
+            .background(barColor)
             Image(nsImage: content)
         }
         .modifier(Lifted(radius: 12))
         .scaleEffect(scale, anchor: .center)
         .frame(width: content.size.width * scale, height: (content.size.height + 30) * scale)
+    }
+
+    /// The title bar in the colour of the window's own top edge, so the two read as one.
+    private var barColor: Color {
+        guard let rep = content.representations.first as? NSBitmapImageRep,
+              let colour = rep.colorAt(x: 4, y: 4) else { return Color(nsColor: .windowBackgroundColor) }
+        return Color(nsColor: colour)
     }
 
     /// As large as fits beside the heading, and under the notification if there is one.

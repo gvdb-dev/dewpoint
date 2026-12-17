@@ -153,3 +153,27 @@ import Testing
         #expect(StatusWords.overall([.caughtUp(lastCopy: nil), .pausedLowDisk(free: 1)], hasProblems: false) == .waiting)
     }
 }
+
+@Suite struct SourceOrderTests {
+    @Test func photosThenDriveThenFoldersByName() {
+        let counts = [
+            ScopeCount(scope: "drive", total: 2, verified: 1),
+            ScopeCount(scope: "folder:Scans", total: 3, verified: 3),
+            ScopeCount(scope: "folder:Archive", total: 4, verified: 4),
+            ScopeCount(scope: "photos", total: 5, verified: 5),
+        ]
+        #expect(ScopeCount.inSourceOrder(counts).map(\.scope) == ["photos", "drive", "folder:Archive", "folder:Scans"])
+    }
+
+    @Test func keepsEveryCountUnchanged() {
+        let counts = [ScopeCount(scope: "folder:A", total: 1, verified: 0), ScopeCount(scope: "photos", total: 9, verified: 8)]
+        let sorted = ScopeCount.inSourceOrder(counts)
+        #expect(sorted.count == 2)
+        #expect(sorted.contains(counts[0]) && sorted.contains(counts[1]))
+    }
+
+    @Test func scopeRankOrdersPhotosDriveFolders() {
+        #expect(ScopeCount.sourceRank("photos") < ScopeCount.sourceRank("drive"))
+        #expect(ScopeCount.sourceRank("drive") < ScopeCount.sourceRank("folder:Scans"))
+    }
+}

@@ -58,7 +58,7 @@ struct DemoState {
     var presence: [DestinationID: Presence] = [:]
     var problems: [DestinationID: [ItemProblem]] = [:]
 
-    /// Synology copying, with one problem found at 09:12; a backup disk switched off for three days.
+    /// Synology copying, with three problems, the latest found at 09:12; a backup disk switched off for three days.
     init(now: Date) {
         let hour: TimeInterval = 3600
         let day: TimeInterval = 86_400
@@ -95,7 +95,7 @@ struct DemoState {
                 ScopeCount(scope: "drive", total: 2_422, verified: 2_316),
                 ScopeCount(scope: "folder:Scans", total: 318, verified: 318),
                 ScopeCount(scope: "photos", total: 12_480, verified: 12_480),
-            ], auditDue: 0, problemCount: 1),
+            ], auditDue: 0, problemCount: 3),
             Self.backupDisk: DestinationReport(scopeCounts: [
                 ScopeCount(scope: "drive", total: 2_422, verified: 2_290),
                 ScopeCount(scope: "folder:Scans", total: 318, verified: 318),
@@ -106,6 +106,12 @@ struct DemoState {
             ItemProblem(name: "Garden plan.pdf", scope: "drive",
                         reason: "Didn't match its checksum when checked. Copying it again.",
                         when: now - 29 * 60, itemID: "demo-garden-plan", kind: .driveFile),
+            ItemProblem(name: "IMG_2041.HEIC", scope: "photos",
+                        reason: "Couldn't be read from Photos: the original isn't downloaded yet.",
+                        when: now - 52 * 60, itemID: "demo-img-2041", kind: .photo),
+            ItemProblem(name: "Tax return 2025.pdf", scope: "folder:Scans",
+                        reason: "Couldn't read it from Scans: you don't have permission to open it.",
+                        when: now - 2 * 3600 - 8 * 60, itemID: "demo-tax-return", kind: .folderFile),
         ]]
     }
 }

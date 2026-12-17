@@ -58,6 +58,21 @@ public struct ScopeCount: Equatable, Sendable {
         "\(Self.grouped(verified)) of \(Self.grouped(total)) copied and verified"
     }
 
+    /// Where a source comes when sources are listed: Photos, then iCloud Drive, then folders.
+    public static func sourceRank(_ scope: String) -> Int {
+        if scope == "photos" { return 0 }
+        if scope == "drive" { return 1 }
+        return 2
+    }
+
+    /// Counts as they are listed: Photos, then iCloud Drive, then folders by name.
+    public static func inSourceOrder(_ counts: [ScopeCount]) -> [ScopeCount] {
+        counts.sorted { a, b in
+            let (ra, rb) = (sourceRank(a.scope), sourceRank(b.scope))
+            return ra != rb ? ra < rb : a.scope < b.scope
+        }
+    }
+
     public static func grouped(_ n: Int) -> String {
         let formatter = NumberFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")

@@ -29,7 +29,7 @@ struct DewPointApp: App {
         Window("Problems", id: "problems") {
             ProblemsView(model: model)
         }
-        .defaultSize(width: 560, height: 420)
+        .windowResizability(.contentSize)
     }
 }
 

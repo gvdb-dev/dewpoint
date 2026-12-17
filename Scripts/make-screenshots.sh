@@ -35,7 +35,7 @@ codesign --force --sign - "$APP" 2>/dev/null
 
 # Drawn into a temporary folder first; AppStore/Screenshots is replaced only once all four are made.
 SHOTS="$WORK/Screenshots"
-"$APP/Contents/MacOS/DewPoint" -demo -demo-shots "$SHOTS" &
+"$APP/Contents/MacOS/DewPoint" -demo -demo-shots "$SHOTS" -demo-dark &
 PID=$!
 for _ in $(seq 120); do
     kill -0 "$PID" 2>/dev/null || break
@@ -53,7 +53,13 @@ for name in 1-every-copy-checked 2-no-password 3-waits 4-problems; do
         exit 1
     fi
 done
+# The single windows, light and dark, are for checking the look, not for the App Store.
+CHECK="$ROOT/build/screenshots/check"
+rm -rf "$CHECK"
+mkdir -p "$CHECK"
+find "$SHOTS" -maxdepth 1 \( -name 'dark-*.png' -o -name 'check-*.png' \) -exec mv {} "$CHECK" \;
 rm -rf "$ROOT/AppStore/Screenshots"
 mkdir -p "$ROOT/AppStore"
 mv "$SHOTS" "$ROOT/AppStore/Screenshots"
 ls "$ROOT/AppStore/Screenshots"
+echo "Light and dark windows for checking: $CHECK"

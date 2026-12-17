@@ -5,40 +5,82 @@ import SwiftUI
 /// with why and when. Each stays until it is copied or dismissed.
 struct ProblemsView: View {
     let model: AppModel
+    @State private var listHeight: CGFloat = 0
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 16) {
             if let name = destinationName {
-                Text("Problems at \(name)").font(.headline)
-                Text("Items still in their source are tried again on the next run. Dismiss one once you've seen it; it comes back if it fails again.")
-                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
-            if model.problems.isEmpty {
-                Text("No problems.").foregroundStyle(.secondary)
-                Spacer()
-            } else {
-                List(model.problems, id: \.listID) { problem in
-                    HStack(alignment: .top) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(problem.name).fontWeight(.medium)
-                            Text(problem.reason).font(.callout)
-                            Text("\(StatusWords.scopeName(problem.scope)), \(problem.when.formatted(date: .abbreviated, time: .shortened))")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button("Dismiss") { model.dismiss(problem) }
+                HStack(alignment: .top, spacing: 12) {
+                    if model.problems.isEmpty {
+                        IconTile.destination(size: 38)
+                    } else {
+                        IconTile("exclamationmark.triangle.fill", color: Palette.warning, size: 38)
                     }
-                    .padding(.vertical, 2)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Problems at \(name)").font(.system(size: 15, weight: .semibold))
+                        Text("Items still in their source are tried again on the next run. Dismiss one once you've seen it; it comes back if it fails again.")
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
+            if model.problems.isEmpty {
+                VStack(spacing: 10) {
+                    IconTile("checkmark", color: Palette.done, size: 44)
+                    Text("No problems").font(.system(size: 13.5, weight: .semibold))
+                    Text("Nothing to look at here.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 26)
+                .card(padding: nil)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(model.problems.enumerated()), id: \.element.listID) { index, problem in
+                            if index > 0 { RowDivider(tile: 30) }
+                            ProblemRow(problem: problem) { model.dismiss(problem) }
+                        }
+                    }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { listHeight = $0 }
+                }
+                .frame(height: min(max(listHeight, 60), 440))
+                .card(padding: nil)
+            }
         }
-        .padding(16)
-        .frame(minWidth: 480, minHeight: 300)
+        .padding(20)
+        .frame(width: 560)
         .task(id: model.problemsDestination) { await model.loadProblems() }
     }
 
     private var destinationName: String? {
         model.settings.destinations.first { $0.id == model.problemsDestination }?.name
+    }
+}
+
+/// One problem: its source's tile, the file, why, and when, with Dismiss on the right.
+private struct ProblemRow: View {
+    let problem: ItemProblem
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 11) {
+            IconTile.source(problem.scope, size: 30)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(problem.name).font(.system(size: 13, weight: .semibold))
+                Text(problem.reason).font(.system(size: 12.5))
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("\(StatusWords.scopeName(problem.scope)), \(problem.when.formatted(date: .abbreviated, time: .shortened))")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 12)
+            Button("Dismiss", action: dismiss)
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .font(.system(size: 12))
+                .padding(.top, 1)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 11)
     }
 }
 

@@ -44,9 +44,7 @@ struct PopoverView: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            Image(nsImage: NSApp.applicationIconImage)
-                .resizable()
-                .frame(width: 26, height: 26)
+            AppIcon(size: 26)
             Text("DewPoint").font(.system(size: 15, weight: .semibold))
             Spacer()
             if model.settings.setupDone {
@@ -92,66 +90,6 @@ struct PopoverView: View {
     }
 }
 
-/// The whole app's state in a word, coloured.
-struct StatePill: View {
-    let state: OverallState
-
-    var body: some View {
-        Label(word, systemImage: symbol)
-            .font(.system(size: 11.5, weight: .semibold))
-            .foregroundStyle(tint)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .background(tint.opacity(0.14), in: Capsule())
-    }
-
-    private var word: String {
-        switch state {
-        case .notSetUp: return "Not set up"
-        case .caughtUp: return "All copied"
-        case .copying: return "Copying"
-        case .waiting: return "Waiting"
-        case .needsAttention: return "Needs a look"
-        }
-    }
-
-    private var symbol: String {
-        switch state {
-        case .notSetUp: return "drop"
-        case .caughtUp: return "checkmark.circle.fill"
-        case .copying: return "arrow.triangle.2.circlepath"
-        case .waiting: return "moon.zzz.fill"
-        case .needsAttention: return "exclamationmark.triangle.fill"
-        }
-    }
-
-    private var tint: Color {
-        switch state {
-        case .notSetUp, .waiting: return .secondary
-        case .caughtUp: return .green
-        case .copying: return .accentColor
-        case .needsAttention: return .orange
-        }
-    }
-}
-
-/// A line of text with a symbol, for warnings and notes.
-struct NoteLine: View {
-    let symbol: String
-    let text: String
-    var tint: Color = .secondary
-
-    var body: some View {
-        Label {
-            Text(text).fixedSize(horizontal: false, vertical: true)
-        } icon: {
-            Image(systemName: symbol).foregroundStyle(tint)
-        }
-        .font(.caption)
-        .foregroundStyle(tint == .secondary ? .secondary : .primary)
-    }
-}
-
 /// One destination: its status in words, how complete each source's copy is, and its
 /// problems. The problem count sits with the counts, so a full count is never shown
 /// on its own while something could not be copied.
@@ -164,11 +102,7 @@ struct DestinationRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .center, spacing: 10) {
-                Image(systemName: "externaldrive.fill")
-                    .font(.system(size: 15))
-                    .foregroundStyle(.white)
-                    .frame(width: 30, height: 30)
-                    .background(driveTint.gradient, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                IconTile.destination(active: model.isActive(destination), size: 30)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(destination.name).font(.system(size: 13.5, weight: .semibold))
                     if model.isActive(destination) {
@@ -191,7 +125,7 @@ struct DestinationRow: View {
                 }
                 if let report = model.reports[destination.id] {
                     VStack(spacing: 6) {
-                        ForEach(report.scopeCounts, id: \.scope) { count in
+                        ForEach(ScopeCount.inSourceOrder(report.scopeCounts), id: \.scope) { count in
                             SourceLine(count: count)
                         }
                     }
@@ -246,10 +180,6 @@ struct DestinationRow: View {
         default: return .secondary
         }
     }
-
-    private var driveTint: Color {
-        model.isActive(destination) ? Color(red: 0.20, green: 0.36, blue: 0.62) : .gray
-    }
 }
 
 /// One source's copy at a destination: its symbol, name and count, with a tick once all of
@@ -259,11 +189,7 @@ private struct SourceLine: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: symbol)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: 20, height: 20)
-                .background(tint.gradient, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            IconTile.source(count.scope, size: 20)
             Text(StatusWords.scopeName(count.scope)).font(.system(size: 12.5))
             Spacer(minLength: 8)
             if count.verified < count.total {
@@ -281,18 +207,6 @@ private struct SourceLine: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(StatusWords.scopeName(count.scope)): \(count.summary)")
-    }
-
-    private var symbol: String {
-        if count.scope == "photos" { return "photo.fill" }
-        if count.scope == "drive" { return "icloud.fill" }
-        return "folder.fill"
-    }
-
-    private var tint: Color {
-        if count.scope == "photos" { return Color(red: 0.93, green: 0.38, blue: 0.47) }
-        if count.scope == "drive" { return Color(red: 0.26, green: 0.56, blue: 0.96) }
-        return Color(red: 0.25, green: 0.69, blue: 0.72)
     }
 }
 

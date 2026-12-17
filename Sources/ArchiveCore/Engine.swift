@@ -1025,9 +1025,11 @@ public actor Engine {
                     log?("\(destination.name): \(top) is missing, copying it again")
                 }
                 for path in missing {
+                    let removed = (try? ledger.isRemovedAtSource(relativePath: path, for: destination.id)) ?? false
                     try? ledger.markAudited(relativePath: path, for: destination.id, ok: false,
-                                            reason: Auditor.missingReason, at: now())
-                    log?("Missing at \(destination.name), copying it again: \(path)")
+                                            reason: Auditor.missingReason(removedAtSource: removed), at: now())
+                    log?(removed ? "Missing at \(destination.name), no longer in the source, so not copied again: \(path)"
+                                 : "Missing at \(destination.name), copying it again: \(path)")
                 }
             }
             start += Self.checkChunk

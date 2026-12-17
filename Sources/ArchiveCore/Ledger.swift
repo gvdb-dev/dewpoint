@@ -430,6 +430,17 @@ public final class Ledger: @unchecked Sendable {
 
     // MARK: Auditing
 
+    /// Whether the item copied to `relativePath` at this destination is no longer in its source.
+    public func isRemovedAtSource(relativePath: String, for destination: DestinationID) throws -> Bool {
+        try queue.sync {
+            try query("""
+                SELECT 1 FROM copies c JOIN items i ON c.item_id = i.id AND c.kind = i.kind
+                WHERE c.destination = ? AND c.path = ? AND i.removed_at IS NOT NULL
+                LIMIT 1
+                """, [.text(destination), .text(relativePath)]) { $0.int(0) }.isEmpty == false
+        }
+    }
+
     /// Copies that are believed good, never-audited first, then oldest audit first.
     public func auditCandidates(for destination: DestinationID, limit: Int) throws -> [(relativePath: String, sha256: String)] {
         try queue.sync {

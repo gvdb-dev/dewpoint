@@ -12,6 +12,13 @@ public struct Auditor: Sendable {
     public static let recheckInterval: TimeInterval = 30 * 86_400
     static let mismatchReason = "Didn't match its checksum when checked. Copying it again."
     static let missingReason = "Missing at the destination. Copying it again."
+    /// For an item no longer in its source, which is not copied again.
+    static let missingRemovedReason = "Missing at the destination; no longer in the source, so not copied again."
+
+    /// The problem text for a copy found missing.
+    static func missingReason(removedAtSource: Bool) -> String {
+        removedAtSource ? missingRemovedReason : missingReason
+    }
 
     private let ledger: Ledger
     private let now: @Sendable () -> Date
@@ -89,7 +96,9 @@ public struct Auditor: Sendable {
                         throw WriteError.destinationGone
                     case .missing:
                         outcome = false
-                        problem = Self.missingReason
+                        let removed = (try? ledger.isRemovedAtSource(relativePath: candidate.relativePath,
+                                                                     for: destination)) ?? false
+                        problem = Self.missingReason(removedAtSource: removed)
                     case .unreadable:
                         // Not a verdict on the copy, so it is not copied again; it stays due.
                         guard Self.rootExists(root) else { throw WriteError.destinationGone }
@@ -104,7 +113,8 @@ public struct Auditor: Sendable {
                 try ledger.markAudited(relativePath: candidate.relativePath, for: destination, ok: outcome,
                                        reason: problem, at: now())
                 checked += 1
-                if !outcome { bad.append(candidate.relativePath) }
+                // One no longer in its source is not copied again, so it isn't counted as bad.
+                if !outcome, problem != Self.missingRemovedReason { bad.append(candidate.relativePath) }
             }
         }
         return (checked, bad, unreadable)

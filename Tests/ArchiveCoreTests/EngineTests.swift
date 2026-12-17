@@ -1299,6 +1299,38 @@ private struct Rig {
         #expect(rig.exists(path(b)))
     }
 
+    /// Copies all three, then "b" is deleted from the source and its copy goes missing.
+    private func rigWithRemovedItemMissing() async throws -> Rig {
+        let rig = try Rig(items: threeItems())
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        rig.source.items.update { $0.removeAll { $0.id == "b" } }
+        await rig.engine.scanAll()
+        try FileManager.default.removeItem(at: rig.root.appendingPathComponent(path(threeItems()[0])))
+        return rig
+    }
+
+    @Test func fullCheckDoesNotPromiseToCopyAnItemRemovedAtTheSource() async throws {
+        let rig = try await rigWithRemovedItemMissing()
+        defer { rig.cleanUp() }
+        await rig.engine.runOnce(full: true)
+        #expect(try rig.ledger.problems(for: rig.destination.id).map(\.reason)
+                == ["Missing at the destination; no longer in the source, so not copied again."])
+        #expect(!rig.logged.get().contains { $0.contains("copying it again") })
+        #expect(rig.source.exported.get() == ["a", "b", "c"])
+    }
+
+    @Test func auditDoesNotPromiseToCopyAnItemRemovedAtTheSource() async throws {
+        let rig = try await rigWithRemovedItemMissing()
+        defer { rig.cleanUp() }
+        rig.clock.set(t0.addingTimeInterval(31 * 86_400))
+        await rig.engine.runOnce(full: false)
+        #expect(try rig.ledger.problems(for: rig.destination.id).map(\.reason)
+                == ["Missing at the destination; no longer in the source, so not copied again."])
+        #expect(!rig.logged.get().contains { $0.contains("copying it again") })
+        #expect(rig.source.exported.get() == ["a", "b", "c"])
+    }
+
     @Test func sumsFileListsEveryCopy() async throws {
         let odd = SourceItem(id: "odd", kind: .photo, scope: "photos", name: "new\nline My Photo.jpg", group: nil,
                              date: t0, size: 12, fingerprint: "f-odd")

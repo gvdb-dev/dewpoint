@@ -12,5 +12,6 @@ let package = Package(
         // The menu bar app.
         .executableTarget(name: "ArchiveApp", dependencies: ["ArchiveCore", "ArchiveSources"]),
         .testTarget(name: "ArchiveCoreTests", dependencies: ["ArchiveCore"]),
+        .testTarget(name: "ArchiveSourcesTests", dependencies: ["ArchiveCore", "ArchiveSources"]),
     ]
 )

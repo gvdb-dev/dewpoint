@@ -382,6 +382,11 @@ private struct Boom: Error {}
         #expect(partials(in: root).isEmpty)
     }
 
+    @Test func volumesThatCantRenameExclusivelyFallBack() {
+        for code in [ENOTSUP, EOPNOTSUPP, ENOSYS, EINVAL] { #expect(SafeWriter.renameExclusiveUnsupported(code)) }
+        for code in [EEXIST, EACCES, EIO, ETIMEDOUT] { #expect(!SafeWriter.renameExclusiveUnsupported(code)) }
+    }
+
     @Test func placingNeverReplacesAFileThatAppeared() throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }

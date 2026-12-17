@@ -473,6 +473,35 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: url.path + "-wal"))
     }
 
+    @Test func newerLedgersWALIsLeftInPlace() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let copy = dir.appendingPathComponent("copy", isDirectory: true)
+        try FileManager.default.createDirectory(at: copy, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("ledger.sqlite")
+        // A newer DewPoint's ledger with changes still in its WAL, as after a crash: copied
+        // while its writer is open, so nothing has been checkpointed.
+        var db: OpaquePointer?
+        #expect(sqlite3_open(url.path, &db) == SQLITE_OK)
+        #expect(sqlite3_exec(db, """
+            PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
+            CREATE TABLE future(x); INSERT INTO future VALUES(1); PRAGMA user_version = 99;
+            """, nil, nil, nil) == SQLITE_OK)
+        for suffix in ["", "-wal", "-shm"] {
+            try FileManager.default.copyItem(atPath: url.path + suffix,
+                                             toPath: copy.appendingPathComponent("ledger.sqlite").path + suffix)
+        }
+        sqlite3_close(db)
+        let target = copy.appendingPathComponent("ledger.sqlite")
+        let before = try Data(contentsOf: target)
+        let wal = try Data(contentsOf: URL(fileURLWithPath: target.path + "-wal"))
+        #expect(!wal.isEmpty)
+
+        #expect(throws: LedgerError.newerVersion) { _ = try Ledger(url: target) }
+        #expect(try Data(contentsOf: target) == before)
+        #expect(try Data(contentsOf: URL(fileURLWithPath: target.path + "-wal")) == wal)
+    }
+
     @Test func upgradesAVersionTwoLedger() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

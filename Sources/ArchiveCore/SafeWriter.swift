@@ -202,11 +202,16 @@ public struct SafeWriter: Sendable {
     /// Moves `source` to `target` only if nothing is at `target`, in one step where the
     /// volume can (`RENAME_EXCL`); otherwise checks, then moves. Returns false, moving
     /// nothing, if something is there.
+    /// Whether `renamex_np` failed with `code` because the volume can't rename exclusively.
+    static func renameExclusiveUnsupported(_ code: Int32) -> Bool {
+        [ENOTSUP, EOPNOTSUPP, ENOSYS, EINVAL].contains(code)
+    }
+
     static func moveExclusive(_ source: URL, to target: URL) throws -> Bool {
         if renamex_np(source.path, target.path, UInt32(RENAME_EXCL)) == 0 { return true }
         let code = errno
         if code == EEXIST { return false }
-        guard code == ENOTSUP || code == EINVAL else { throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
+        guard renameExclusiveUnsupported(code) else { throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
         // This volume can't rename exclusively. `moveItem` never replaces a file either.
         if FileManager.default.fileExists(atPath: target.path) { return false }
         try FileManager.default.moveItem(at: source, to: target)

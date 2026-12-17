@@ -67,6 +67,12 @@ public final class Ledger: @unchecked Sendable {
     /// Pass a file URL, or a URL whose last component is `:memory:` for a throwaway ledger.
     public init(url: URL) throws {
         let location = url.lastPathComponent == ":memory:" ? ":memory:" : url.path
+        // Read-only first: closing a read-write connection would checkpoint a newer
+        // DewPoint's WAL into its ledger.
+        if location != ":memory:", FileManager.default.fileExists(atPath: location),
+           let version = Self.userVersion(readOnlyAt: location), version > Self.schemaVersion {
+            throw LedgerError.newerVersion
+        }
         var handle: OpaquePointer?
         let rc = sqlite3_open_v2(location, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil)
         guard rc == SQLITE_OK, let handle else {
@@ -630,6 +636,19 @@ public final class Ledger: @unchecked Sendable {
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_step(stmt) == SQLITE_ROW, let text = sqlite3_column_text(stmt, 0) else { return false }
         return String(cString: text) == "ok"
+    }
+
+    /// The ledger's `user_version`, read through a read-only connection (which never
+    /// checkpoints), or nil if it can't be read that way.
+    private static func userVersion(readOnlyAt path: String) -> Int64? {
+        var handle: OpaquePointer?
+        defer { sqlite3_close(handle) }
+        guard sqlite3_open_v2(path, &handle, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let handle else { return nil }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, "PRAGMA user_version", -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return sqlite3_column_int64(stmt, 0)
     }
 
     // MARK: SQLite plumbing (call only on the queue, or during init)

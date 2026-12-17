@@ -48,3 +48,29 @@ func utc(_ s: String) -> Date {
     #expect(Paths.versionPath(for: "Drive/a.pdf", at: utc("2026-12-17T09:05:03Z"))
             == ".versions/Drive/a.pdf/2026-12-17 090503 a.pdf")
 }
+
+private func longName() -> String { String(repeating: "a", count: 251) + ".jpg" }
+
+@Test func versionPathStaysWithinNameLimit() {
+    let name = longName()
+    #expect(name.utf8.count == 255)
+    let path = Paths.versionPath(for: "Drive/" + name, at: utc("2026-12-17T09:05:03Z"))
+    let leaf = String(path.split(separator: "/").last!)
+    #expect(leaf.utf8.count <= 255)
+    #expect(leaf.hasPrefix("2026-12-17 090503 aaa"))
+    #expect(leaf.hasSuffix(".jpg"))
+}
+
+@Test func duplicatesIgnoreCase() {
+    #expect(Paths.deduplicated("Photos/2026/03/IMG_0001.HEIC", taken: ["Photos/2026/03/img_0001.heic"])
+            == "Photos/2026/03/IMG_0001 (2).HEIC")
+    #expect(Paths.deduplicated("a/B.txt", taken: ["a/b.txt", "A/B (2).TXT"]) == "a/B (3).txt")
+}
+
+@Test func duplicateOfLongNameStaysWithinNameLimit() {
+    let path = "Drive/" + longName()
+    let result = Paths.deduplicated(path, taken: [path])
+    let leaf = String(result.split(separator: "/").last!)
+    #expect(leaf.utf8.count <= 255)
+    #expect(leaf.hasSuffix(" (2).jpg"))
+}

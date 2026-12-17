@@ -49,14 +49,7 @@ public enum Paths {
         while let last = cleaned.last, last == "." || last == " " { cleaned.removeLast() }
         if cleaned.isEmpty || cleaned == ".." { return "_" }
 
-        if cleaned.utf8.count > maxNameBytes {
-            let (stem, ext) = split(cleaned)
-            var stemChars = Array(stem)
-            while !stemChars.isEmpty, String(stemChars).utf8.count + ext.utf8.count > maxNameBytes {
-                stemChars.removeLast()
-            }
-            cleaned = String(stemChars) + ext
-        }
+        cleaned = fit(cleaned, reserving: 0)
         return cleaned
     }
 
@@ -83,25 +76,42 @@ public enum Paths {
                            parts.year ?? 0, parts.month ?? 0, parts.day ?? 0,
                            parts.hour ?? 0, parts.minute ?? 0, parts.second ?? 0)
         let leaf = relativePath.split(separator: "/").last.map(String.init) ?? relativePath
-        return ".versions/\(relativePath)/\(stamp) \(leaf)"
+        let prefix = "\(stamp) "
+        return ".versions/\(relativePath)/\(prefix)\(fit(leaf, reserving: prefix.utf8.count))"
     }
 
+    /// Case-insensitive, because the NAS share may be. The numbered name stays within 255 bytes.
     public static func deduplicated(_ path: String, taken: Set<String>) -> String {
-        guard taken.contains(path) else { return path }
+        let takenFolded = Set(taken.map { $0.lowercased() })
+        guard takenFolded.contains(path.lowercased()) else { return path }
         let slash = path.lastIndex(of: "/")
         let dir = slash.map { String(path[...$0]) } ?? ""
         let leaf = slash.map { String(path[path.index(after: $0)...]) } ?? path
         let (stem, ext) = split(leaf)
         var n = 2
         while true {
-            let candidate = "\(dir)\(stem) (\(n))\(ext)"
-            if !taken.contains(candidate) { return candidate }
+            let suffix = " (\(n))"
+            let shortStem = fit(stem, reserving: suffix.utf8.count + ext.utf8.count)
+            let candidate = "\(dir)\(shortStem)\(suffix)\(ext)"
+            if !takenFolded.contains(candidate.lowercased()) { return candidate }
             n += 1
         }
     }
 
     private static func components(of group: String?) -> [String] {
         (group ?? "").split(separator: "/").map { safeName(String($0)) }
+    }
+
+    /// Truncates the stem (by whole characters, extension kept) so the name plus
+    /// `reserved` extra bytes fits in 255 bytes.
+    private static func fit(_ leaf: String, reserving reserved: Int) -> String {
+        guard leaf.utf8.count + reserved > maxNameBytes else { return leaf }
+        let (stem, ext) = split(leaf)
+        var chars = Array(stem)
+        while !chars.isEmpty, String(chars).utf8.count + ext.utf8.count + reserved > maxNameBytes {
+            chars.removeLast()
+        }
+        return String(chars) + ext
     }
 
     /// Splits "name.ext" into ("name", ".ext"); a leading dot is not an extension.

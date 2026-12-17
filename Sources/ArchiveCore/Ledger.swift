@@ -146,6 +146,15 @@ public final class Ledger: @unchecked Sendable {
         }
     }
 
+    /// When the most recent copy to this destination was made, or nil if none was.
+    public func lastCopy(for destination: DestinationID) throws -> Date? {
+        try queue.sync {
+            try query("SELECT MAX(copied_at) FROM copies WHERE destination = ?", [.text(destination)]) {
+                $0.optionalReal(0).map(Date.init(timeIntervalSince1970:))
+            }.first ?? nil
+        }
+    }
+
     // MARK: Paths
 
     public func assignedPath(for itemID: String, kind: ItemKind) throws -> String? {
@@ -240,6 +249,9 @@ public final class Ledger: @unchecked Sendable {
         }
         func int(_ i: Int32) -> Int64 { sqlite3_column_int64(stmt, i) }
         func real(_ i: Int32) -> Double { sqlite3_column_double(stmt, i) }
+        func optionalReal(_ i: Int32) -> Double? {
+            sqlite3_column_type(stmt, i) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, i)
+        }
     }
 
     private func failure() -> LedgerError {

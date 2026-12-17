@@ -14,6 +14,8 @@ public actor Engine {
     static let resumeMargin: Int64 = 5_000_000_000
     /// Files in the moving average used for the time estimate.
     static let rateWindow = 20
+    /// Write failures in a row (no success between) that stop a destination's run.
+    static let failureLimit = 5
 
     private let ledger: Ledger
     private let sources: [any Source]
@@ -25,7 +27,6 @@ public actor Engine {
 
     public private(set) var statuses: [DestinationID: ArchiveStatus] = [:]
     public private(set) var lastSeen: [DestinationID: Date] = [:]
-    private var lastCopy: [DestinationID: Date] = [:]
     /// Attention text by source index, for sources that could not be read.
     private var sourceProblems: [Int: String] = [:]
     private var pausedForDisk = false
@@ -33,7 +34,14 @@ public actor Engine {
     private var running = false
     private var recent: [(bytes: Int64, seconds: TimeInterval)] = []
 
-    private enum Outcome { case copied, skipped, destinationGone }
+    private enum Outcome {
+        case copied
+        /// Not copied for a reason on the source side; retried next run.
+        case skipped
+        /// The write failed at the destination for a reason other than it being gone.
+        case failed(Error)
+        case destinationGone
+    }
 
     private struct ItemKey: Hashable {
         let id: String
@@ -128,6 +136,7 @@ public actor Engine {
         }
 
         var skipped: Set<ItemKey> = []
+        var failuresInARow = 0
         while !stopRequested {
             let batch: [SourceItem]
             do {
@@ -143,15 +152,29 @@ public actor Engine {
                 if let paused = checkDisk() { return paused }
                 statuses[destination.id] = copyingStatus(for: destination.id)
                 switch await copy(item, to: destination.id, with: writer) {
-                case .copied: break
-                case .skipped: skipped.insert(ItemKey(item))
-                case .destinationGone: return .waiting(lastSeen: lastSeen[destination.id])
+                case .copied:
+                    failuresInARow = 0
+                case .skipped:
+                    skipped.insert(ItemKey(item))
+                case .failed(let error):
+                    skipped.insert(ItemKey(item))
+                    failuresInARow += 1
+                    if failuresInARow >= Self.failureLimit {
+                        return .needsAttention("Copying to \(destination.name) keeps failing: \(Self.shortReason(error)). Is it full?")
+                    }
+                case .destinationGone:
+                    // A network error can come from the source too (iCloud timing out), so ask
+                    // the resolver, which probes the destination, before calling it gone.
+                    guard case .success = await resolver.resolve(destination) else {
+                        return .waiting(lastSeen: lastSeen[destination.id])
+                    }
+                    skipped.insert(ItemKey(item))
                 }
             }
         }
 
         if let stats = try? ledger.stats(for: destination.id), stats.pending == 0 {
-            return .caughtUp(lastCopy: lastCopy[destination.id])
+            return .caughtUp(lastCopy: (try? ledger.lastCopy(for: destination.id)) ?? nil)
         }
         return copyingStatus(for: destination.id)
     }
@@ -177,7 +200,6 @@ public actor Engine {
             }
             let finished = now()
             try ledger.markCopied(item, to: destination, result: result, at: finished)
-            lastCopy[destination] = finished
             recordRate(bytes: result.size, seconds: finished.timeIntervalSince(started))
             outcome = .copied
         } catch WriteError.destinationGone {
@@ -185,9 +207,15 @@ public actor Engine {
         } catch SourceError.accessDenied {
             sourceProblems[index] = Self.accessMessage(for: source)
             outcome = .skipped
-        } catch {
-            // Changed while copying, gone from the source, or a file error: retried next run.
+        } catch is SourceError {
             outcome = .skipped
+        } catch WriteError.sizeMismatch {
+            // Changed at the source while copying.
+            outcome = .skipped
+        } catch is CancellationError {
+            outcome = .skipped
+        } catch {
+            outcome = .failed(error)
         }
         await source.release(item)
         return outcome
@@ -262,6 +290,13 @@ public actor Engine {
 
     private var currentSourceProblem: String? {
         sourceProblems.keys.sorted().first.flatMap { sourceProblems[$0] }
+    }
+
+    /// The error's description, at most 80 characters.
+    private static func shortReason(_ error: Error) -> String {
+        let text: String
+        if case WriteError.io(let message) = error { text = message } else { text = error.localizedDescription }
+        return String(text.prefix(80))
     }
 
     private static func accessMessage(for source: any Source) -> String {

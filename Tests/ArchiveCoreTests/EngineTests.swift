@@ -117,8 +117,11 @@ private struct Rig {
     @Test func networkTimeoutDuringWriteWaitsQuietly() async throws {
         let rig = try Rig(items: threeItems())
         defer { rig.cleanUp() }
+        let resolver = rig.resolver
+        // The NAS is switched off: the share still looks mounted, writes time out, the probe fails.
         rig.source.beforeExport.set { item in
             guard item.id == "b" else { return }
+            resolver.result.set(.failure(.away))
             throw NSError(domain: NSCocoaErrorDomain, code: 512, userInfo: [
                 NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))])
         }
@@ -299,5 +302,73 @@ private struct Rig {
         await rig.engine.runOnce(full: false)
         #expect(rig.exists("Photos/2026/12/IMG.jpg"))
         #expect(rig.exists("Photos/2026/12/IMG (2).jpg"))
+    }
+
+    @Test func sourceTimeoutIsNotDestinationGone() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        // iCloud timing out inside export, while the destination is still there.
+        rig.source.beforeExport.set { item in
+            guard item.id == "b" else { return }
+            throw NSError(domain: NSCocoaErrorDomain, code: 512, userInfo: [
+                NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))])
+        }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(rig.source.exported.get() == ["a", "b", "c"])
+        #expect(try rig.ledger.pending(for: rig.destination.id, limit: 10).map(\.id) == ["b"])
+        #expect(rig.source.released.get().contains("b"))
+        guard case .copying(remaining: 1, _) = await rig.status() else {
+            Issue.record("expected copying with 1 remaining, got \(String(describing: await rig.status()))")
+            return
+        }
+    }
+
+    @Test func repeatedFailuresNeedAttention() async throws {
+        let items = (1...7).map { item("i\($0)", daysOld: $0) }
+        let rig = try Rig(items: items)
+        defer { rig.cleanUp() }
+        rig.source.beforeExport.set { _ in throw CocoaError(.fileWriteOutOfSpace) }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(rig.source.exported.get() == ["i1", "i2", "i3", "i4", "i5"])
+        guard case .needsAttention(let text) = await rig.status() else {
+            Issue.record("expected needsAttention, got \(String(describing: await rig.status()))")
+            return
+        }
+        #expect(text.hasPrefix("Copying to Synology keeps failing: "))
+        #expect(text.hasSuffix(". Is it full?"))
+        let reason = text.dropFirst("Copying to Synology keeps failing: ".count).dropLast(". Is it full?".count)
+        #expect(!reason.isEmpty && reason.count <= 80)
+
+        rig.source.beforeExport.set(nil)
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
+    }
+
+    @Test func aSuccessResetsTheFailureCount() async throws {
+        let items = (1...8).map { item("i\($0)", daysOld: $0) }
+        let rig = try Rig(items: items)
+        defer { rig.cleanUp() }
+        rig.source.beforeExport.set { item in
+            if item.id != "i5" { throw CocoaError(.fileWriteOutOfSpace) }
+        }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(rig.source.exported.get().count == 8)
+        if case .needsAttention = await rig.status() { Issue.record("four failures in a row is not enough") }
+    }
+
+    @Test func caughtUpSurvivesARestart() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        let later = t0.addingTimeInterval(3600)
+        let restarted = Engine(ledger: rig.ledger, sources: [rig.source], destinations: [rig.destination],
+                               resolver: rig.resolver, disk: rig.disk, now: { later })
+        await restarted.scanAll()
+        await restarted.runOnce(full: false)
+        #expect(await restarted.statuses[rig.destination.id] == .caughtUp(lastCopy: t0))
     }
 }

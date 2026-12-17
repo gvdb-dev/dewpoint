@@ -169,4 +169,16 @@ import Testing
         #expect(before.copied == 1 && before.pending == 1 && before.pendingBytes == 40)
         #expect(try reopened.assignedPath(for: "a", kind: .photo) == "Photos/a.jpg")
     }
+
+    @Test func lastCopyIsLatestCopiedAt() throws {
+        let ledger = try memory()
+        #expect(try ledger.lastCopy(for: "A") == nil)
+        try ledger.recordScan([item("a"), item("b")], kinds: [.photo], at: t0)
+        try ledger.markCopied(item("a"), to: "A", result: result("Photos/a.jpg"), at: t0.addingTimeInterval(60))
+        try ledger.markCopied(item("b"), to: "A", result: result("Photos/b.jpg"), at: t0.addingTimeInterval(30))
+        try ledger.markCopied(item("b"), to: "B", result: result("Photos/b.jpg"), at: t0.addingTimeInterval(90))
+        #expect(try ledger.lastCopy(for: "A") == t0.addingTimeInterval(60))
+        #expect(try ledger.lastCopy(for: "B") == t0.addingTimeInterval(90))
+        #expect(try ledger.lastCopy(for: "C") == nil)
+    }
 }

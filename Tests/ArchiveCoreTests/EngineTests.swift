@@ -893,22 +893,52 @@ private struct Rig {
         #expect(rig.source.exported.get() == ["a", "b", "c"])
     }
 
-    @Test func missingTopFolderDoesNotRequeueIt() async throws {
+    @Test func missingTopFolderIsRequeued() async throws {
+        let drive = FakeSource(kinds: [.driveFile], scope: "drive",
+                               items: [item("d1", daysOld: 4, kind: .driveFile, scope: "drive")])
+        let rig = try Rig(items: threeItems(), sources: [drive])
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        // The root is there (the probe just worked), so a missing top folder means its files are missing.
+        try FileManager.default.removeItem(at: rig.root.appendingPathComponent("Photos"))
+        await rig.engine.runOnce(full: true)
+        #expect(rig.logged.get().contains("Synology: Photos is missing, copying it again"))
+        #expect(rig.source.exported.get() == ["a", "b", "c", "a", "b", "c"])
+        for i in threeItems() { #expect(rig.exists(path(i))) }
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
+    }
+
+    @Test func fullCheckOfADestinationChosenAgain() async throws {
         let rig = try Rig(items: threeItems())
         defer { rig.cleanUp() }
         await rig.engine.scanAll()
         await rig.engine.runOnce(full: false)
-        try FileManager.default.removeItem(at: rig.root.appendingPathComponent("Photos"))
-        let calls = Locked(0)
-        let root = rig.root
-        let dropping = ClosureResolver {
-            calls.update { n -> Int in n += 1; return n } == 1 ? .success(root) : .failure(.away)
-        }
+        let b = threeItems()[0]
+        try FileManager.default.removeItem(at: rig.root.appendingPathComponent(path(b)))
+        // Chosen again: the new engine checks every copy there in its next run, full or not.
         let engine = Engine(ledger: rig.ledger, sources: [rig.source], destinations: [rig.destination],
-                            resolver: dropping, disk: rig.disk, now: { t0 })
-        await engine.runOnce(full: true)
-        #expect(await engine.statuses[rig.destination.id] == .waiting(lastSeen: t0))
-        #expect(try rig.ledger.stats(for: rig.destination.id).pending == 0)
+                            resolver: rig.resolver, disk: rig.disk, now: { t0 }, fullCheck: [rig.destination.id])
+        await engine.scanAll()
+        await engine.runOnce(full: false)
+        #expect(rig.exists(path(b)))
+        #expect(await engine.fullChecksDone == [rig.destination.id])
+        // Once only.
+        try FileManager.default.removeItem(at: rig.root.appendingPathComponent(path(b)))
+        await engine.runOnce(full: false)
+        #expect(!rig.exists(path(b)))
+    }
+
+    @Test func fullCheckOfADestinationChosenAgainWaitsForIt() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        rig.resolver.result.set(.failure(.away))
+        let engine = Engine(ledger: rig.ledger, sources: [rig.source], destinations: [rig.destination],
+                            resolver: rig.resolver, disk: rig.disk, now: { t0 }, fullCheck: [rig.destination.id])
+        await engine.runOnce(full: false)
+        #expect(await engine.fullChecksDone.isEmpty)
     }
 
     @Test func clearedSourceProblemClearsAttention() async throws {

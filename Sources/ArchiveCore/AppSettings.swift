@@ -44,8 +44,26 @@ public struct AppSettings: Codable, Sendable {
     public var diskFloorGB = 20
     /// When the last run started.
     public var lastRun: Date?
+    /// Destinations whose every copy is to be checked in the next run that reaches them
+    /// (one chosen again may be a different folder, or one restored from a backup).
+    public var fullCheckDue: Set<DestinationID> = []
 
     public init() {}
+
+    /// A destination that needed choosing again (moved or renamed) was chosen: the same
+    /// destination, so what was copied to it still counts, but every copy there is checked
+    /// in the next run that reaches it.
+    public mutating func destinationChosenAgain(_ id: DestinationID, bookmark: Data, path: String) {
+        guard let index = destinations.firstIndex(where: { $0.id == id }) else { return }
+        destinations[index].bookmark = bookmark
+        pickedPaths[id] = path
+        fullCheckDue.insert(id)
+    }
+
+    /// A run checked every copy at these destinations.
+    public mutating func fullChecksDone(_ ids: Set<DestinationID>) {
+        fullCheckDue.subtract(ids)
+    }
 
     public var diskFloorBytes: Int64 { Int64(diskFloorGB) * 1_000_000_000 }
 
@@ -76,7 +94,8 @@ public struct AppSettings: Codable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case setupDone, photosOn, sharedAlbumsOn, drive, driveOn, folders, usedFolderNames, destinations,
-             destinationsAdded, pickedPaths, lastSeen, lastChecked, lastReminded, schedule, reminderDays, diskFloorGB, lastRun
+             destinationsAdded, pickedPaths, lastSeen, lastChecked, lastReminded, schedule, reminderDays, diskFloorGB, lastRun,
+             fullCheckDue
     }
 
     /// Missing keys take their defaults, so a file from an older version keeps its setup.
@@ -100,5 +119,6 @@ public struct AppSettings: Codable, Sendable {
         reminderDays = try c.decodeIfPresent(Int.self, forKey: .reminderDays) ?? d.reminderDays
         diskFloorGB = try c.decodeIfPresent(Int.self, forKey: .diskFloorGB) ?? d.diskFloorGB
         lastRun = try c.decodeIfPresent(Date.self, forKey: .lastRun)
+        fullCheckDue = try c.decodeIfPresent(Set<DestinationID>.self, forKey: .fullCheckDue) ?? d.fullCheckDue
     }
 }

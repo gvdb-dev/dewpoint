@@ -77,6 +77,11 @@ public actor Engine {
     private var onPublish: (@Sendable (DestinationID, ArchiveStatus) -> Void)?
     /// Why `SHA256SUMS` could not be written at a destination's last try.
     private var checksumsErrors: [DestinationID: String] = [:]
+    /// Destinations whose every copy is checked in the next run that reaches them, as in a
+    /// full run (one chosen again).
+    private var fullChecksDue: Set<DestinationID>
+    /// Destinations whose every copy a run of this engine has checked (see `fullCheck`).
+    public private(set) var fullChecksDone: Set<DestinationID> = []
 
     private enum Outcome {
         case copied
@@ -104,10 +109,13 @@ public actor Engine {
     /// `fileExists` is used by the full re-check: it returns false only when the file is
     /// plainly missing and throws for anything else (such as a network timeout). `log` is
     /// handed a line of English for each status change, copy, failed check and audit.
+    /// Every copy at the destinations in `fullCheck` is checked in the next run that
+    /// reaches them, full or not; `fullChecksDone` says when that has happened.
     public init(ledger: Ledger, sources: [any Source], destinations: [Destination],
                 resolver: any DestinationResolver, disk: any DiskSpace,
                 floor: Int64 = 20_000_000_000,
                 now: @escaping @Sendable () -> Date = Date.init,
+                fullCheck: Set<DestinationID> = [],
                 fileExists: @escaping @Sendable (URL) throws -> Bool = Engine.fileExists,
                 log: (@Sendable (String) -> Void)? = nil) {
         self.ledger = ledger
@@ -117,6 +125,7 @@ public actor Engine {
         self.disk = disk
         self.floor = floor
         self.now = now
+        self.fullChecksDue = fullCheck
         self.fileExists = fileExists
         self.log = log
     }
@@ -715,9 +724,17 @@ public actor Engine {
             // A leftover temp file is harmless; carry on copying.
         }
 
-        if full { publish(.checking, for: destination.id) }
-        if full, await !requeueMissing(for: destination, root: root) {
-            return .waiting(lastSeen: lastSeen[destination.id])
+        if full || fullChecksDue.contains(destination.id) {
+            publish(.checking, for: destination.id)
+            switch await requeueMissing(for: destination, root: root) {
+            case .gone:
+                return .waiting(lastSeen: lastSeen[destination.id])
+            case .done:
+                fullChecksDue.remove(destination.id)
+                fullChecksDone.insert(destination.id)
+            case .cutShort:
+                break
+            }
         }
 
         progress[destination.id] = nil
@@ -939,18 +956,30 @@ public actor Engine {
         return try ledger.assignedPath(for: item.id, kind: item.kind) ?? claimed
     }
 
+    /// How a check of every copy at a destination ended.
+    private enum CheckEnd {
+        /// Every copy was looked at.
+        case done
+        /// Stopped, or stopped at something odd while the destination is still there.
+        case cutShort
+        case gone
+    }
+
     /// Queues copies whose file is plainly missing (ENOENT) at the destination. Any other
     /// error stops the check, and the resolver is asked whether the destination is still
-    /// there. Returns false if it is gone.
+    /// there.
     ///
     /// An unmounted share makes every file look missing, so before a chunk's missing files
-    /// are queued, the root and their top folders (such as `Photos`) must still be there;
-    /// if not, nothing from that chunk is queued and the check stops.
-    private func requeueMissing(for destination: Destination, root: URL) async -> Bool {
-        guard let copies = try? ledger.auditCandidates(for: destination.id, limit: Int.max) else { return true }
+    /// are queued, the root must still be there; if not, nothing from that chunk is queued
+    /// and the check stops. A missing top folder (such as `Photos`) with the root there
+    /// means its files are missing: once the resolver has found the destination there and
+    /// writable again, they are queued and the check goes on.
+    private func requeueMissing(for destination: Destination, root: URL) async -> CheckEnd {
+        guard let copies = try? ledger.auditCandidates(for: destination.id, limit: Int.max) else { return .cutShort }
+        var topsLookedAt: Set<String> = []
         var start = 0
         while start < copies.count {
-            if stopRequested { return true }
+            if stopRequested { return .cutShort }
             var missing: [String] = []
             for copy in copies[start..<min(start + Self.checkChunk, copies.count)] {
                 do {
@@ -958,14 +987,19 @@ public actor Engine {
                         missing.append(copy.relativePath)
                     }
                 } catch {
-                    return await destinationStillThere(destination)
+                    return await destinationStillThere(destination) ? .cutShort : .gone
                 }
             }
             if !missing.isEmpty {
+                guard (try? fileExists(root)) == true else {
+                    return await destinationStillThere(destination) ? .cutShort : .gone
+                }
                 let tops = Set(missing.compactMap { $0.split(separator: "/").first.map(String.init) })
-                let anchors = [root] + tops.sorted().map { root.appendingPathComponent($0) }
-                let anchored = anchors.allSatisfy { (try? fileExists($0)) == true }
-                guard anchored else { return await destinationStillThere(destination) }
+                for top in tops.sorted() where topsLookedAt.insert(top).inserted {
+                    guard (try? fileExists(root.appendingPathComponent(top))) != true else { continue }
+                    guard await destinationStillThere(destination) else { return .gone }
+                    log?("\(destination.name): \(top) is missing, copying it again")
+                }
                 for path in missing {
                     try? ledger.markAudited(relativePath: path, for: destination.id, ok: false,
                                             reason: Auditor.missingReason, at: now())
@@ -975,7 +1009,7 @@ public actor Engine {
             start += Self.checkChunk
             await Task.yield()
         }
-        return true
+        return .done
     }
 
     /// Asked when the full check runs into something odd. Either way the check stops.

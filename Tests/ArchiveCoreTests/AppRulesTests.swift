@@ -274,6 +274,21 @@ import Testing
         #expect(settings.inactiveScopes(isPro: true) == ["photos", "drive", "folder:Letters", "folder:Removed"])
     }
 
+    @Test func choosingADestinationAgainAsksForAFullCheckOfIt() throws {
+        var settings = AppSettings()
+        settings.destinations = [Destination(id: "D", name: "Synology", bookmark: Data([1])),
+                                 Destination(id: "E", name: "Disk", bookmark: Data([2]))]
+        settings.destinationChosenAgain("D", bookmark: Data([9]), path: "/Volumes/New")
+        #expect(settings.destinations.map(\.bookmark) == [Data([9]), Data([2])])
+        #expect(settings.pickedPaths["D"] == "/Volumes/New")
+        #expect(settings.fullCheckDue == ["D"])
+        let back = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+        #expect(back.fullCheckDue == ["D"])
+        // Done once a run has checked every copy there.
+        settings.fullChecksDone(["D"])
+        #expect(settings.fullCheckDue.isEmpty)
+    }
+
     @Test func driveNotChosenIsNotActive() {
         let settings = AppSettings()
         #expect(settings.activeScopes(isPro: false) == ["photos"])

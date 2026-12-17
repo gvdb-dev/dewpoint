@@ -311,6 +311,7 @@ final class AppModel {
         where completed && DisplayRules.reached(lastSeen: engineSeen[destination.id], runStarted: started) {
             settings.lastChecked[destination.id] = finished
         }
+        settings.fullChecksDone(await engine.fullChecksDone)
         save()
         await refreshActiveProblems()
         guard let ledger else { return }
@@ -499,6 +500,7 @@ final class AppModel {
         let log = log
         let engine = Engine(ledger: ledger, sources: sources, destinations: destinations, resolver: resolver,
                             disk: SystemDisk(), floor: settings.diskFloorBytes,
+                            fullCheck: settings.fullCheckDue.intersection(destinations.map(\.id)),
                             log: { line in log.write(line) })
         self.engine = engine
         statuses = [:]
@@ -696,12 +698,9 @@ final class AppModel {
         do {
             let bookmark = try FolderPicker.bookmark(for: url)
             update(rebuild: true) {
-                if let index = $0.destinations.firstIndex(where: { $0.id == id }) {
-                    $0.destinations[index].bookmark = bookmark
-                }
-                $0.pickedPaths[id] = FolderRules.storedPath(for: url)
+                $0.destinationChosenAgain(id, bookmark: bookmark, path: FolderRules.storedPath(for: url))
             }
-            log.write("Destination chosen again: \(destination.name) at \(url.path)")
+            log.write("Destination chosen again: \(destination.name) at \(url.path); every copy there is checked in the next run")
             return .done
         } catch {
             return .refused("DewPoint couldn't keep access to that folder: \(error.localizedDescription)")
@@ -713,6 +712,7 @@ final class AppModel {
         update(rebuild: true) {
             $0.destinations.removeAll { $0.id == id }
             $0.pickedPaths[id] = nil
+            $0.fullCheckDue.remove(id)
         }
         statuses[id] = nil
         reports[id] = nil

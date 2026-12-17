@@ -9,7 +9,7 @@ import ServiceManagement
 enum PickResult: Equatable {
     case done
     case cancelled
-    /// Not without Pro: show `ProLimits.pitch`.
+    /// Not without Pro: show the pitch (`ProState.pitch`).
     case needsPro
     /// Not allowed; the text says why.
     case refused(String)
@@ -25,15 +25,10 @@ final class AppModel {
     static let presenceInterval: Duration = .seconds(60)
     static let reminderCheckInterval: TimeInterval = 15 * 60
 
-    let entitlements: any Entitlements
-    /// As the entitlements last said; a purchase or a refund mid-session changes it.
-    private(set) var isPro: Bool
-    /// Pro's price in the buyer's currency, once the store has said.
-    private(set) var proPrice: String?
-    /// Whether this build sells Pro (the open app doesn't).
-    var canPurchase: Bool { entitlements.canPurchase }
-    /// "That's in Pro", with the store's price when known.
-    var pitch: String { ProLimits.pitch(price: proPrice) }
+    /// Whether Pro is unlocked, its price, and buying it. A purchase or a refund
+    /// mid-session changes it, and the engine is rebuilt (see `proFlipped`).
+    let pro: ProState
+    var isPro: Bool { pro.isPro }
 
     private(set) var settings: AppSettings
     /// The engine's statuses, as last read.
@@ -77,9 +72,7 @@ final class AppModel {
     @ObservationIgnored private var loginStatusTick = 0
 
     init(entitlements: any Entitlements = FreeEntitlements()) {
-        self.entitlements = entitlements
-        isPro = entitlements.isPro
-        proPrice = entitlements.price
+        pro = ProState(entitlements)
         let log = ActivityLog(url: AppFiles.log)
         self.log = log
         settings = AppFiles.loadSettings(log: log)
@@ -107,7 +100,7 @@ final class AppModel {
                   + (settings.setupDone ? "" : ", not set up yet"))
 
         observeSleepAndQuit()
-        entitlements.observeChanges { [weak self] in self?.entitlementsChanged() }
+        pro.onFlip = { [weak self] isPro in self?.proFlipped(isPro) }
         if settings.setupDone { reconfigure() }
         Task { [weak self] in
             while true {
@@ -123,6 +116,12 @@ final class AppModel {
     /// The destinations copied to (without Pro, only the first).
     var activeDestinations: [Destination] {
         settings.setupDone ? ProLimits.usableDestinations(settings.destinations, isPro: isPro) : []
+    }
+
+    /// Every destination the engine looks after: those copied to, and without Pro the
+    /// others too, checked but not copied to.
+    var checkedDestinations: [Destination] {
+        settings.setupDone ? settings.destinations : []
     }
 
     func isActive(_ destination: Destination) -> Bool {
@@ -263,7 +262,7 @@ final class AppModel {
     /// A run finds out whether each destination is there sooner than the minute's check
     /// (which waits while a run goes), so its statuses update the presence shown.
     private func syncPresence() {
-        for destination in activeDestinations {
+        for destination in checkedDestinations {
             guard let found = DisplayRules.presence(from: statuses[destination.id]),
                   presence[destination.id] != found else { continue }
             if presence[destination.id] != nil { log.write("\(destination.name): \(Self.describe(found))") }
@@ -278,7 +277,7 @@ final class AppModel {
         }
         let finished = Date()
         let engineSeen = await engine.lastSeen
-        for destination in activeDestinations
+        for destination in checkedDestinations
         where completed && DisplayRules.reached(lastSeen: engineSeen[destination.id], runStarted: started) {
             settings.lastChecked[destination.id] = finished
         }
@@ -332,7 +331,7 @@ final class AppModel {
     private func checkPresence(forceRun: Bool) async {
         guard settings.setupDone, engine != nil else { return }
         var appeared = false
-        for destination in activeDestinations {
+        for destination in checkedDestinations {
             let id = destination.id
             guard forceRun || DisplayRules.checkDue(presence: presence[id], lastCheck: lastChecks[id], now: Date()) else {
                 continue
@@ -359,7 +358,7 @@ final class AppModel {
         await notifyAttention()
         await checkReminders()
 
-        let anyPresent = activeDestinations.contains { presence[$0.id] == .present }
+        let anyPresent = checkedDestinations.contains { presence[$0.id] == .present }
         if forceRun {
             startRun(full: false, reason: "Run now")
         } else if DisplayRules.shouldStartRun(schedule: settings.schedule, appeared: appeared, anyPresent: anyPresent,
@@ -371,7 +370,7 @@ final class AppModel {
     /// A presence check that had timed out ended present (a slow remount): look again now,
     /// not at the next tick. The resolver hands back the answer it already has.
     private func destinationAnsweredLate(_ id: DestinationID) {
-        guard settings.setupDone, engine != nil, activeDestinations.contains(where: { $0.id == id }) else { return }
+        guard settings.setupDone, engine != nil, checkedDestinations.contains(where: { $0.id == id }) else { return }
         lastChecks[id] = nil
         enqueue { [weak self] in await self?.checkPresence(forceRun: false) }
     }
@@ -392,7 +391,7 @@ final class AppModel {
         if let last = lastReminderCheck, now.timeIntervalSince(last) < Self.reminderCheckInterval { return }
         lastReminderCheck = now
         guard let ledger else { return }
-        for destination in activeDestinations where presence[destination.id] != .present {
+        for destination in checkedDestinations where presence[destination.id] != .present {
             let id = destination.id
             guard let stats = await Task.detached(operation: { try? ledger.stats(for: id) }).value else { continue }
             let firstAdded = settings.destinationsAdded[id] ?? now
@@ -462,10 +461,12 @@ final class AppModel {
         let sources = sourceAccess.makeSources(settings, isPro: isPro) { [weak self] id, data in
             Task { @MainActor in self?.renewSourceBookmark(id, data) }
         }
-        let destinations = activeDestinations
+        let destinations = checkedDestinations
+        let locked = ProLimits.lockedDestinations(settings.destinations, isPro: isPro)
         resolver.keepOnly(Set(destinations.map(\.id)))
         let log = log
-        let engine = Engine(ledger: ledger, sources: sources, destinations: destinations, resolver: resolver,
+        let engine = Engine(ledger: ledger, sources: sources, destinations: destinations,
+                            checkOnly: Set(locked.map(\.id)), resolver: resolver,
                             disk: SystemDisk(), floor: settings.diskFloorBytes,
                             log: { line in log.write(line) })
         self.engine = engine
@@ -477,9 +478,10 @@ final class AppModel {
         reports = await engine.reports
         await refreshActiveProblems()
         log.write("Copying \(sources.map { StatusWords.scopeName($0.scope) }.joined(separator: ", ")) to "
-                  + "\(destinations.map(\.name).joined(separator: ", ")); \(settings.schedule), "
+                  + "\(activeDestinations.map(\.name).joined(separator: ", ")); \(settings.schedule), "
                   + "reminder after \(settings.reminderDays) days, pause below \(settings.diskFloorGB) GB free"
-                  + (inactive.isEmpty ? "" : "; not copying \(inactive.joined(separator: ", "))"))
+                  + (inactive.isEmpty ? "" : "; not copying \(inactive.joined(separator: ", "))")
+                  + (locked.isEmpty ? "" : "; checking only, without Pro: \(locked.map(\.name).joined(separator: ", "))"))
         enqueue { [weak self] in await self?.checkPresence(forceRun: false) }
         if let full = rerunAfterRebuild {
             rerunAfterRebuild = nil
@@ -489,35 +491,28 @@ final class AppModel {
 
     // MARK: Pro
 
-    /// Pro bought, restored, refunded or revoked: settings unlock (or lock) at once, and the
-    /// engine is rebuilt with the destinations and folders now allowed.
-    private func entitlementsChanged() {
-        proPrice = entitlements.price
-        let now = entitlements.isPro
-        guard now != isPro else { return }
-        isPro = now
-        log.write(now ? "Pro unlocked" : "Pro no longer unlocked")
+    /// Pro bought, approved, restored, refunded or revoked: settings unlock (or lock) at
+    /// once, and the engine is rebuilt with the destinations and folders now allowed.
+    private func proFlipped(_ isPro: Bool) {
+        log.write(isPro ? "Pro unlocked" : "Pro no longer unlocked")
         if settings.setupDone { reconfigure() }
     }
 
-    /// Buys Pro; the text to show if it didn't go through.
+    /// Buys Pro; the text to show if it didn't simply work.
     func buyPro() async -> String? {
         log.write("Buy Pro")
-        do {
-            try await entitlements.buy()
-            return nil
-        } catch {
-            log.write("Buying Pro failed: \(error)")
-            return "The purchase didn't go through. Nothing was charged."
-        }
+        let problem = await pro.buy()
+        if let problem { log.write("Buying Pro: \(problem)") }
+        if pro.waitingForApproval { log.write("Buying Pro: waiting for approval") }
+        return problem
     }
 
-    /// Restores Pro; the text to show if nothing was found.
+    /// Restores Pro; the text to show if it isn't unlocked after.
     func restorePurchases() async -> String? {
         log.write("Restore purchases")
-        await entitlements.restore()
-        entitlementsChanged()
-        return isPro ? nil : "No purchase of DewPoint Pro was found for this Apple Account."
+        let problem = await pro.restore()
+        if let problem { log.write("Restore purchases: \(problem)") }
+        return problem
     }
 
     // MARK: Problems

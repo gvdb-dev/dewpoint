@@ -11,8 +11,8 @@ import Testing
         let free = FreeEntitlements()
         #expect(!free.canPurchase)
         #expect(free.price == nil)
-        try await free.buy()
-        await free.restore()
+        #expect(try await free.buy() == .cancelled)
+        try await free.restore()
         #expect(!free.isPro)
     }
 
@@ -34,6 +34,13 @@ import Testing
         #expect(ProLimits.usableDestinations([String](), isPro: false).isEmpty)
         #expect(ProLimits.usableFolders(["x", "y"], isPro: false).isEmpty)
         #expect(ProLimits.usableFolders(["x", "y"], isPro: true) == ["x", "y"])
+    }
+
+    @Test func destinationsBeyondTheFreeOneAreCheckedOnlyWithoutPro() {
+        #expect(ProLimits.lockedDestinations(["a", "b", "c"], isPro: false) == ["b", "c"])
+        #expect(ProLimits.lockedDestinations(["a", "b", "c"], isPro: true).isEmpty)
+        #expect(ProLimits.lockedDestinations(["a"], isPro: false).isEmpty)
+        #expect(ProLimits.lockedDestination == "Copying here needs DewPoint Pro. Files already here are still checked.")
     }
 
     @Test func pitchNamesThePrice() {

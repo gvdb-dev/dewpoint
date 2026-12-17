@@ -102,7 +102,10 @@ struct DestinationRow: View {
                     }
                 }
             } else {
-                Text("Not copied to. \(model.pitch)").font(.caption).foregroundStyle(.secondary)
+                Text(ProLimits.lockedDestination).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(model.lastCheckedText(for: destination, now: now))
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
     }

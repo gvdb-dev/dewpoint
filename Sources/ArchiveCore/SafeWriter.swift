@@ -124,12 +124,31 @@ public struct SafeWriter: Sendable {
         return FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory) && isDirectory.boolValue
     }
 
-    /// A vanished root wins over whatever error it caused. File system errors become `.io`;
-    /// anything else (such as the caller's own error from `produce`) is passed through.
+    /// A vanished root wins over whatever error it caused, and so does a network error: a
+    /// switched-off NAS stays listed as mounted, so its root still "exists" while writes time
+    /// out. File system errors become `.io`; anything else (such as the caller's own error
+    /// from `produce`) is passed through.
     private func failure(_ error: Error) -> Error {
-        if !rootExists() { return WriteError.destinationGone }
+        if !rootExists() || Self.isNetworkLoss(error) { return WriteError.destinationGone }
         if error is WriteError || error is CancellationError { return error }
         return error is POSIXError || error is CocoaError ? WriteError.io(error.localizedDescription) : error
+    }
+
+    private static let networkLossCodes: Set<Int> = [
+        Int(ETIMEDOUT), Int(ENOTCONN), Int(EHOSTDOWN), Int(EHOSTUNREACH), Int(ENETDOWN), Int(ENETUNREACH),
+    ]
+
+    /// True if the error, or any error under it (NSUnderlyingErrorKey), is a POSIX network loss.
+    private static func isNetworkLoss(_ error: Error) -> Bool {
+        if error is WriteError || error is CancellationError { return false }
+        var current: NSError? = error as NSError
+        var depth = 0
+        while let nsError = current, depth < 16 {
+            if nsError.domain == NSPOSIXErrorDomain, networkLossCodes.contains(nsError.code) { return true }
+            current = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
+            depth += 1
+        }
+        return false
     }
 
     /// `.partial-<uuid>-<name>`, with the name cut so the whole thing stays within 255 bytes.

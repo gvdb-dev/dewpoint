@@ -117,6 +117,33 @@ private struct Boom: Error {}
         }
     }
 
+    @Test func networkErrorsAreDestinationGoneEvenIfRootExists() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for code in [ETIMEDOUT, ENOTCONN, EHOSTDOWN, EHOSTUNREACH, ENETDOWN, ENETUNREACH] {
+            // What a write to a switched-off NAS throws: Cocoa 512 wrapping the POSIX error.
+            let nested = NSError(domain: NSCocoaErrorDomain, code: 512, userInfo: [
+                NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(code))])
+            await #expect(throws: WriteError.destinationGone) {
+                try await SafeWriter(root: root).write(relativePath: "a.txt", expectedSize: nil) { _ in throw nested }
+            }
+        }
+        #expect(FileManager.default.fileExists(atPath: root.path))
+    }
+
+    @Test func otherPosixErrorsAreNotDestinationGone() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let nested = NSError(domain: NSCocoaErrorDomain, code: 512, userInfo: [
+            NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES))])
+        do {
+            _ = try await SafeWriter(root: root).write(relativePath: "a.txt", expectedSize: nil) { _ in throw nested }
+            Issue.record("expected a throw")
+        } catch {
+            #expect(error as? WriteError != .destinationGone)
+        }
+    }
+
     @Test func longNamesStillGetATempFile() async throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }

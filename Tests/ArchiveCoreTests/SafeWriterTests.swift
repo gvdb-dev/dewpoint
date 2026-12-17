@@ -18,7 +18,6 @@ private func hex(_ data: Data) -> String {
     SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
 }
 
-
 private func partials(in root: URL) -> [String] {
     let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)?
         .compactMap { ($0 as? URL)?.lastPathComponent } ?? []

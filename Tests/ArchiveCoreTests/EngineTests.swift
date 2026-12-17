@@ -19,7 +19,6 @@ private func threeItems() -> [SourceItem] {
 
 private func path(_ item: SourceItem) -> String { Paths.relativePath(for: item, folderName: nil) }
 
-
 /// Makes every later insert into the ledger's copies table fail, through a second connection.
 private func breakCopiesTable(at file: URL) throws {
     var db: OpaquePointer?

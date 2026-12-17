@@ -208,7 +208,8 @@ public struct SafeWriter: Sendable {
         let fd = open(url.path, O_RDONLY | O_CLOEXEC)
         guard fd >= 0 else { throw POSIXError.current() }
         defer { close(fd) }
-        guard fcntl(fd, F_NOCACHE, 1) != -1 else { throw POSIXError.current() }
+        // Without this the read-back could come from this Mac's cache, so it would prove nothing.
+        guard fcntl(fd, F_NOCACHE, 1) != -1 else { throw WriteError.io("Can't turn off caching on this destination") }
         var hasher = SHA256()
         var size: Int64 = 0
         var buffer = [UInt8](repeating: 0, count: chunkSize)
@@ -269,6 +270,8 @@ final class HashingFileSink: ByteSink, @unchecked Sendable {
                             if errno == EINTR { continue }
                             throw POSIXError.current()
                         }
+                        // Nothing written for a non-empty buffer would loop for ever.
+                        if count == 0 { throw POSIXError(.EIO) }
                         offset += count
                     }
                 }

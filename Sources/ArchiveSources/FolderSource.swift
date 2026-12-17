@@ -137,14 +137,24 @@ public final class FolderSource: Source, @unchecked Sendable {
         }
     }
 
-    /// Hands the file's bytes to the sink in order, `chunkSize` at a time.
+    /// Hands the file's bytes to the sink in order, `chunkSize` at a time. Reads with POSIX
+    /// `read` into one reused buffer: `FileHandle.read` returns autoreleased data, and on this
+    /// queue nothing drains the pool until the file ends, so a large file would be held in
+    /// memory whole.
     static func stream(_ url: URL, into sink: ByteSink, cancelled: CancelFlag) throws {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        var buffer = [UInt8](repeating: 0, count: chunkSize)
         while true {
             if cancelled.isSet { throw CancellationError() }
-            guard let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty else { return }
-            try sink.write(chunk)
+            let count = buffer.withUnsafeMutableBytes { read(fd, $0.baseAddress, chunkSize) }
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            if count == 0 { return }
+            try sink.write(Data(buffer[..<count]))
         }
     }
 

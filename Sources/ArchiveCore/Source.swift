@@ -31,6 +31,11 @@ public protocol ScanSink: Sendable {
     /// `prefixes`, and that the scan does not record, is gone. Applied only once the scan
     /// has finished without error or cancellation.
     func gone(idPrefixes prefixes: [String]) async throws
+    /// Every item of this source whose id starts with one of `prefixes` counts as seen by
+    /// this scan though it was not recorded, so it is left as it is: marked gone neither by
+    /// a full scan nor through `gone`. For something the source found but could not list
+    /// the files of this time (a Photos asset whose resources came back empty).
+    func seen(idPrefixes prefixes: [String]) async throws
 }
 
 /// A source that can also report only what changed since an earlier point (Photos). The
@@ -85,6 +90,7 @@ final class CollectingSink: ScanSink, @unchecked Sendable {
     var items: [SourceItem] { lock.withLock { collected } }
     func record(_ items: [SourceItem]) async throws { lock.withLock { collected += items } }
     func gone(idPrefixes prefixes: [String]) async throws {}
+    func seen(idPrefixes prefixes: [String]) async throws {}
 }
 
 /// Where a source puts an item's bytes. Writes may come from any thread, one at a time,

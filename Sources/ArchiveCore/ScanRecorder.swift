@@ -12,6 +12,7 @@ final class ScanRecorder: ScanSink, @unchecked Sendable {
     private let lock = NSLock()
     private var seen: Set<String> = []
     private var goneIDPrefixes: [String] = []
+    private var seenIDPrefixes: Set<String> = []
     private var recorded = 0
 
     init(ledger: Ledger, scope: String, now: @escaping @Sendable () -> Date,
@@ -39,11 +40,20 @@ final class ScanRecorder: ScanSink, @unchecked Sendable {
         lock.withLock { goneIDPrefixes += prefixes }
     }
 
+    func seen(idPrefixes prefixes: [String]) async throws {
+        lock.withLock { seenIDPrefixes.formUnion(prefixes) }
+    }
+
+    /// How many things the source found but could not list the files of (prefixes seen
+    /// without items), and so left as they were.
+    var leftAsTheyWere: Int { lock.withLock { seenIDPrefixes.count } }
+
     /// Ends a scan that completed: marks removed the scope's items it did not see that are
     /// of `kinds` (nil: any kind, for a full scan), or whose id starts with a prefix the scan
-    /// said is gone.
+    /// said is gone. Items whose id starts with a prefix the scan said it saw are left alone.
     func finish(kinds: Set<ItemKind>?, at date: Date) throws {
-        let (seen, prefixes) = lock.withLock { (self.seen, goneIDPrefixes) }
-        try ledger.finishScan(scope: scope, seen: seen, kinds: kinds, idPrefixes: prefixes, at: date)
+        let (seen, prefixes, kept) = lock.withLock { (self.seen, goneIDPrefixes, seenIDPrefixes) }
+        try ledger.finishScan(scope: scope, seen: seen, kinds: kinds, idPrefixes: prefixes,
+                              seenIDPrefixes: kept.sorted(), at: date)
     }
 }

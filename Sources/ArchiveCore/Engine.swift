@@ -58,6 +58,8 @@ public actor Engine {
     private var scanWaiters: [CheckedContinuation<Void, Never>] = []
     /// The scans of the current `scanAndRun`, cancelled by `stop`.
     private var scanTask: Task<Void, Never>?
+    /// Counts `scanAndRun` calls, so a cancellation that arrives late stops only its own run.
+    private var runNumber = 0
     /// A full run asked for while another run was going; done when that one finishes.
     private var fullRequested = false
     private var recent: [(bytes: Int64, seconds: TimeInterval)] = []
@@ -209,6 +211,8 @@ public actor Engine {
         defer { scanning = false }
         showChecking()
         scanningSources = Set(sources.indices)
+        runNumber += 1
+        let number = runNumber
         let scans = Task { await self.scanSources(full: full) }
         scanTask = scans
         await withTaskCancellationHandler {
@@ -216,8 +220,10 @@ public actor Engine {
             if stopRequested || Task.isCancelled { scans.cancel() }
             await scans.value
         } onCancel: {
+            // Cancelled other than through `stop()`: the scans end without finishing, so the
+            // run is stopped as `stop()` would (and never ends caught up, see `halted`).
             scans.cancel()
-            Task { await self.wakeCopying() }
+            Task { await self.stopCancelledRun(number) }
         }
         scanTask = nil
         scanningSources = []
@@ -281,6 +287,12 @@ public actor Engine {
             }
             sourceProblems[index] = nil
             log?("\(name): \(kind), \(Self.itemCount(recorder.count)) in \(StatusWords.duration(now().timeIntervalSince(started)))")
+            let left = recorder.leftAsTheyWere
+            if left == 1 {
+                log?("\(name): 1 item had no files listed this time and was left as it was")
+            } else if left > 1 {
+                log?("\(name): \(ScopeCount.grouped(left)) items had no files listed this time and were left as they were")
+            }
         } catch SourceError.accessDenied {
             sourceProblems[index] = Self.accessMessage(for: source)
         } catch SourceError.gone {
@@ -320,6 +332,17 @@ public actor Engine {
             await self?.wakeCopying()
         }
     }
+
+    /// Stops run `number`, whose task was cancelled, if it is still going.
+    private func stopCancelledRun(_ number: Int) {
+        guard number == runNumber, scanning else { return }
+        stopRequested = true
+        wakeCopying()
+    }
+
+    /// The run was stopped, or its task cancelled: it must not end caught up, since a
+    /// scan it waited for may have been cut short.
+    private var halted: Bool { stopRequested || Task.isCancelled }
 
     /// Wakes every copy loop waiting for a scan.
     private func wakeCopying() {
@@ -365,7 +388,7 @@ public actor Engine {
                     // Caught up is published only once the lists are written (in `finish`).
                     // Lists are written only then, so they change when albums do, not with
                     // every run of a long copy. A stopped run publishes nothing more.
-                    if !stopRequested {
+                    if !halted {
                         if albums == nil { albums = await albumFiles() }
                         await finish(destination, caughtUp: status, albums: albums ?? [])
                     }
@@ -374,7 +397,7 @@ public actor Engine {
                 }
                 refreshReport(for: destination.id)
             }
-            guard fullRequested, !stopRequested else { break }
+            guard fullRequested, !halted else { break }
             fullRequested = false
             full = true
         }
@@ -421,10 +444,10 @@ public actor Engine {
             log?("Checking copies at \(destination.name) stopped: \(Self.shortReason(error))")
             return
         }
-        if !bad.isEmpty, !stopRequested {
+        if !bad.isEmpty, !halted {
             let status = await run(destination, full: false)
             if case .caughtUp = status {
-                if !stopRequested { _ = await publishAfterLists(status, albums, destination, writer) }
+                if !halted { _ = await publishAfterLists(status, albums, destination, writer) }
             } else {
                 publish(status, for: destination.id)
             }
@@ -437,7 +460,7 @@ public actor Engine {
     private func publishAfterLists(_ caughtUp: ArchiveStatus, _ albums: [(file: String, ids: [String])],
                                    _ destination: Destination, _ writer: SafeWriter) async -> Bool {
         guard await writeLists(albums, to: destination.id, with: writer) else {
-            if !stopRequested { publish(.waiting(lastSeen: lastSeen[destination.id]), for: destination.id) }
+            if !halted { publish(.waiting(lastSeen: lastSeen[destination.id]), for: destination.id) }
             return false
         }
         if let reason = checksumsErrors[destination.id] {
@@ -460,9 +483,9 @@ public actor Engine {
     private func writeLists(_ albums: [(file: String, ids: [String])], to destination: DestinationID,
                             with writer: SafeWriter) async -> Bool {
         if await !writeAlbumLists(albums, to: destination, with: writer) { return false }
-        if stopRequested { return false }
+        if halted { return false }
         if await !writeChecksums(for: destination, with: writer) { return false }
-        return !stopRequested
+        return !halted
     }
 
     /// Writes a file the app makes itself, replacing it in place only if it is still the
@@ -686,7 +709,9 @@ public actor Engine {
             }
         }
 
-        if scanningSources.isEmpty, let stats = try? ledger.stats(for: destination.id), stats.pending == 0 {
+        // A cancelled run's scans may have been cut short, so it is never caught up.
+        if scanningSources.isEmpty, !Task.isCancelled, let stats = try? ledger.stats(for: destination.id),
+           stats.pending == 0 {
             return .caughtUp(lastCopy: (try? ledger.lastCopy(for: destination.id)) ?? nil)
         }
         return copyingStatus(for: destination.id)

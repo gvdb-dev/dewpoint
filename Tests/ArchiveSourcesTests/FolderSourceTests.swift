@@ -165,6 +165,7 @@ private final class ChunkCounter: ScanSink, @unchecked Sendable {
     var chunkSizes: [Int] { sizes.withLock { counts } }
     func record(_ items: [SourceItem]) async throws { sizes.withLock { counts.append(items.count) } }
     func gone(idPrefixes prefixes: [String]) async throws {}
+    func seen(idPrefixes prefixes: [String]) async throws {}
 }
 
 @Test func folderScanRecordsInChunks() async throws {

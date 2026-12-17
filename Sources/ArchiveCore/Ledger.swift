@@ -162,9 +162,10 @@ public final class Ledger: @unchecked Sendable {
     /// Ends a scan that completed without error or cancellation: of the items stored under
     /// `scope` and not removed, those whose id is not in `seen` are marked removed at the
     /// source if they are of one of `kinds` (nil: of any kind; a full scan), or if their id
-    /// starts with one of `idPrefixes`. Nothing else is touched.
+    /// starts with one of `idPrefixes`. Items whose id starts with one of `seenIDPrefixes`
+    /// count as seen, so are never marked removed. Nothing else is touched.
     public func finishScan(scope: String, seen: Set<String>, kinds: Set<ItemKind>?,
-                           idPrefixes: [String] = [], at date: Date) throws {
+                           idPrefixes: [String] = [], seenIDPrefixes: [String] = [], at date: Date) throws {
         if let kinds, kinds.isEmpty, idPrefixes.isEmpty { return }
         try queue.sync {
             try exec("BEGIN IMMEDIATE")
@@ -177,6 +178,10 @@ public final class Ledger: @unchecked Sendable {
                     try bind(insert, [.text(id)])
                     guard sqlite3_step(insert) == SQLITE_DONE else { throw failure() }
                     sqlite3_reset(insert)
+                }
+                for prefix in seenIDPrefixes where !prefix.isEmpty {
+                    try run("INSERT OR IGNORE INTO temp.scan_seen(id) SELECT id FROM items WHERE scope = ? AND id >= ? AND id < ?",
+                            [.text(scope), .text(prefix), .text(prefix + "\u{10FFFF}")])
                 }
                 let removedAt = Bind.real(date.timeIntervalSince1970)
                 let unseen = "scope = ? AND removed_at IS NULL AND id NOT IN (SELECT id FROM temp.scan_seen)"

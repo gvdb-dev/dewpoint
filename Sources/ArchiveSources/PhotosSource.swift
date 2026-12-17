@@ -30,25 +30,32 @@ public final class PhotosSource: ChangeTracking, AlbumListing {
         }
     }
 
+    /// An asset whose resources come back empty is not taken as gone: it is reported as
+    /// seen without items, so what the ledger has of it is left as it was.
     private static func walk(includeShared: Bool, cancelled: CancelFlag,
                              emit: @escaping @Sendable (ScanEvent) -> Void) throws {
         var chunk = ChunkBuffer(emit)
         var seen: Set<String> = []
+        var noFiles: Set<String> = []
         let library = PHAsset.fetchAssets(with: fetchOptions(sources: [.typeUserLibrary]))
         try visit(library, cancelled: cancelled) { asset in
             let items = Self.items(for: asset, kind: .photo, group: nil)
+            if items.isEmpty { noFiles.insert(asset.localIdentifier) }
             if includeShared { for item in items { seen.insert(item.id) } }
             chunk.append(contentsOf: items)
         }
         chunk.flush()
-        guard includeShared else { return }
-        try walkSharedAlbums(seen: &seen, cancelled: cancelled, chunk: &chunk)
-        chunk.flush()
+        if includeShared {
+            try walkSharedAlbums(seen: &seen, noFiles: &noFiles, cancelled: cancelled, chunk: &chunk)
+            chunk.flush()
+        }
+        if !noFiles.isEmpty { emit(.seen(noFiles.sorted().map(ChangeSet.prefix))) }
     }
 
     /// Every Shared Album's assets, each item once (the first album it is in names its
-    /// folder), leaving out the ids in `seen`.
-    private static func walkSharedAlbums(seen: inout Set<String>, cancelled: CancelFlag,
+    /// folder), leaving out the ids in `seen`. Assets whose resources come back empty are
+    /// added to `noFiles`.
+    private static func walkSharedAlbums(seen: inout Set<String>, noFiles: inout Set<String>, cancelled: CancelFlag,
                                          chunk: inout ChunkBuffer) throws {
         let albums = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumCloudShared, options: nil)
         for index in 0..<albums.count {
@@ -57,7 +64,9 @@ public final class PhotosSource: ChangeTracking, AlbumListing {
             let title = album.localizedTitle ?? "Shared Album"
             let assets = PHAsset.fetchAssets(in: album, options: fetchOptions(sources: [.typeCloudShared]))
             try visit(assets, cancelled: cancelled) { asset in
-                for item in Self.items(for: asset, kind: .sharedPhoto, group: title) where seen.insert(item.id).inserted {
+                let items = Self.items(for: asset, kind: .sharedPhoto, group: title)
+                if items.isEmpty { noFiles.insert(asset.localIdentifier) }
+                for item in items where seen.insert(item.id).inserted {
                     chunk.append(item)
                 }
             }
@@ -83,34 +92,40 @@ public final class PhotosSource: ChangeTracking, AlbumListing {
         return ScanSummary(completeKinds: [.sharedPhoto])
     }
 
+    /// What each named asset comes to is decided by `ChangeSet.plan`: an asset is found
+    /// only if it lists at least one file, so one whose resources come back empty, or a
+    /// changed one that can't be fetched, is left as it was, never marked gone.
     private static func walkChanges(since data: Data, includeShared: Bool, cancelled: CancelFlag,
                                     emit: @escaping @Sendable (ScanEvent) -> Void) throws {
         let changes = try changedIdentifiers(since: data, cancelled: cancelled)
-        let options = fetchOptions(sources: [.typeUserLibrary])
-        // An asset said to be deleted that is still there is read again instead: only what
-        // is really gone is marked so.
-        let stillThere = PHAsset.fetchAssets(withLocalIdentifiers: Array(changes.deleted), options: options)
-        var reread = changes.changed
-        for index in 0..<stillThere.count { reread.insert(stillThere.object(at: index).localIdentifier) }
-        let deleted = changes.deleted.subtracting(reread)
-
+        let named = changes.changed.union(changes.deleted)
         var chunk = ChunkBuffer(emit)
-        var found: [String] = []
-        if !reread.isEmpty {
-            let assets = PHAsset.fetchAssets(withLocalIdentifiers: Array(reread), options: options)
+        var fetchable: Set<String> = []
+        var found: Set<String> = []
+        if !named.isEmpty {
+            // An asset said to be deleted that is still there is read again too: only what
+            // is really gone is marked so.
+            let assets = PHAsset.fetchAssets(withLocalIdentifiers: Array(named),
+                                             options: fetchOptions(sources: [.typeUserLibrary]))
             try visit(assets, cancelled: cancelled) { asset in
-                found.append(asset.localIdentifier)
-                chunk.append(contentsOf: Self.items(for: asset, kind: .photo, group: nil))
+                fetchable.insert(asset.localIdentifier)
+                let items = Self.items(for: asset, kind: .photo, group: nil)
+                guard !items.isEmpty else { return }
+                found.insert(asset.localIdentifier)
+                chunk.append(contentsOf: items)
             }
         }
         chunk.flush()
-        // Each asset read again now has exactly the items just recorded; one that could not
-        // be read is left as it is, for the next full scan.
-        emit(.gone(found.map { "\($0)#" } + deleted.sorted().map { "\($0)#" }))
-        guard includeShared else { return }
-        var seen: Set<String> = []
-        try walkSharedAlbums(seen: &seen, cancelled: cancelled, chunk: &chunk)
-        chunk.flush()
+        let plan = ChangeSet.plan(changed: changes.changed, deleted: changes.deleted,
+                                  fetchable: fetchable, foundWithItems: found)
+        emit(.gone(plan.gonePrefixes.sorted()))
+        var noFiles = plan.reread.subtracting(found)
+        if includeShared {
+            var seen: Set<String> = []
+            try walkSharedAlbums(seen: &seen, noFiles: &noFiles, cancelled: cancelled, chunk: &chunk)
+            chunk.flush()
+        }
+        if !noFiles.isEmpty { emit(.seen(noFiles.sorted().map(ChangeSet.prefix))) }
     }
 
     /// Asset ids added or changed, and deleted, since the archived token. Throws

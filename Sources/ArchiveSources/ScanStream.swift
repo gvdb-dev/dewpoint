@@ -5,6 +5,7 @@ import Foundation
 enum ScanEvent: Sendable {
     case items([SourceItem])
     case gone([String])
+    case seen([String])
 }
 
 enum WalkStep<Result: Sendable>: Sendable {
@@ -38,6 +39,7 @@ func runWalk<Result: Sendable>(
             switch step {
             case .event(.items(let items)): try await sink.record(items)
             case .event(.gone(let prefixes)): try await sink.gone(idPrefixes: prefixes)
+            case .event(.seen(let prefixes)): try await sink.seen(idPrefixes: prefixes)
             case .done(let value): result = value
             }
         }

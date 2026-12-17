@@ -509,6 +509,22 @@ import Testing
         #expect(Set(try ledger.pending(for: "A", limit: 10).map(\.id)) == ["x#1", "y#1", "d"])
     }
 
+    @Test func finishScanKeepsWhatWasSeenByPrefix() throws {
+        let ledger = try memory()
+        try ledger.recordScan([item("x#1"), item("x#9"), item("x2#1"), item("y#1"), item("s#1", kind: .sharedPhoto)],
+                              scope: "photos", at: t0)
+        try ledger.recordScan([item("x#1", kind: .driveFile)], scope: "drive", at: t0)
+        // A full scan that recorded nothing, but saw "x" and "s" without their files: only
+        // what starts with "x#" or "s#" stays, in its own scope. "x2#1" is not "x".
+        try ledger.finishScan(scope: "photos", seen: [], kinds: nil, seenIDPrefixes: ["x#", "s#"], at: t0)
+        #expect(Set(try ledger.pending(for: "A", limit: 10).map { "\($0.scope):\($0.id)" })
+                == ["photos:x#1", "photos:x#9", "photos:s#1", "drive:x#1"])
+        #expect(try ledger.stats(for: "A").removedAtSource == 2)
+        // A prefix seen also wins over the same prefix said to be gone.
+        try ledger.finishScan(scope: "photos", seen: [], kinds: [], idPrefixes: ["x#"], seenIDPrefixes: ["x#"], at: t0)
+        #expect(try ledger.stats(for: "A").removedAtSource == 2)
+    }
+
     @Test func pendingCanLeaveOutScopes() throws {
         let ledger = try memory()
         try ledger.recordScan([item("p")], scope: "photos", at: t0)

@@ -37,6 +37,9 @@ final class FakeSource: Source, @unchecked Sendable {
     let actualSizes = Locked<[String: Int]>([:])
     let beforeExport = Locked<(@Sendable (SourceItem) throws -> Void)?>(nil)
     let duringExport = Locked<(@Sendable (SourceItem) async -> Void)?>(nil)
+    /// Export goes on to the end even if its task is cancelled, as a copy that was already
+    /// past its last cancellation check does.
+    let exportIgnoresCancellation = Locked(false)
     let exported = Locked<[String]>([])
     let released = Locked<[String]>([])
     let maxConcurrent = Locked(0)
@@ -93,7 +96,7 @@ final class FakeSource: Source, @unchecked Sendable {
         exported.update { $0.append(item.id) }
         try beforeExport.get()?(item)
         await duringExport.get()?(item)
-        try await Task.sleep(for: .milliseconds(5))
+        if !exportIgnoresCancellation.get() { try await Task.sleep(for: .milliseconds(5)) }
         let full = actualSizes.get()[item.id] ?? Int(item.size)
         let count = shortWrites.get().contains(item.id) ? max(0, full - 1) : full
         // In two chunks, as real sources hand over more than one.
@@ -150,14 +153,18 @@ final class FakeDisk: DiskSpace, @unchecked Sendable {
     func freeBytes() -> Int64 { free.get() }
 }
 
-/// A `FakeSource` that can also report its changes, as Photos does. `changes` is what the
-/// next scan of changes finds; `changesError` is thrown instead if set (an expired token).
+/// A `FakeSource` that can also report its changes, as Photos does, with Photos-shaped ids:
+/// every item id is "<asset id>#<resource type>", and an asset's prefix is "<asset id>#".
+/// `changes` is what the next scan of changes finds; `changesError` is thrown instead if
+/// set (an expired token). `noFilesListed` are assets found whose resources came back
+/// empty: every scan, full or of changes, reports them as seen without items.
 final class FakeTrackingSource: ChangeTracking, @unchecked Sendable {
     let inner: FakeSource
     /// The token `changeToken()` returns; each scan of changes is asked since the last one kept.
     let token = Locked<Data?>(Data("t1".utf8))
     let changes = Locked<(changed: [SourceItem], goneIDPrefixes: [String])>((changed: [], goneIDPrefixes: []))
     let changesError = Locked<Error?>(nil)
+    let noFilesListed = Locked<[String]>([])
     /// The tokens scans of changes were asked since, in order.
     let askedSince = Locked<[Data]>([])
 
@@ -168,9 +175,14 @@ final class FakeTrackingSource: ChangeTracking, @unchecked Sendable {
     var kinds: Set<ItemKind> { inner.kinds }
     var folderName: String? { inner.folderName }
     var scope: String { inner.scope }
-    func scan(into sink: ScanSink) async throws { try await inner.scan(into: sink) }
     func export(_ item: SourceItem, into sink: ByteSink) async throws { try await inner.export(item, into: sink) }
     func release(_ item: SourceItem) async { await inner.release(item) }
+
+    func scan(into sink: ScanSink) async throws {
+        Self.checkShapes(inner.items.get(), prefixes: [])
+        try await inner.scan(into: sink)
+        try await sink.seen(idPrefixes: noFilesListed.get().map { "\($0)#" })
+    }
 
     func changeToken() async -> Data? { token.get() }
 
@@ -178,8 +190,23 @@ final class FakeTrackingSource: ChangeTracking, @unchecked Sendable {
         askedSince.update { $0.append(token) }
         if let error = changesError.get() { throw error }
         let found = changes.get()
+        Self.checkShapes(found.changed, prefixes: found.goneIDPrefixes)
         try await inner.hand(found.changed, to: sink)
         try await sink.gone(idPrefixes: found.goneIDPrefixes)
+        try await sink.seen(idPrefixes: noFilesListed.get().map { "\($0)#" })
         return ScanSummary()
+    }
+
+    /// Holds the fake to the real contract, so a test can't pass on ids Photos never makes.
+    private static func checkShapes(_ items: [SourceItem], prefixes: [String]) {
+        for item in items {
+            let parts = item.id.split(separator: "#", omittingEmptySubsequences: false)
+            precondition(parts.count == 2 && !parts[0].isEmpty && Int(parts[1]) != nil,
+                         "\(item.id) is not shaped <asset id>#<resource type>")
+        }
+        for prefix in prefixes {
+            precondition(prefix.count > 1 && prefix.last == "#" && prefix.dropLast().firstIndex(of: "#") == nil,
+                         "\(prefix) is not shaped <asset id>#")
+        }
     }
 }

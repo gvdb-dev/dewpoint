@@ -1501,6 +1501,44 @@ private struct ByIDResolver: DestinationResolver {
         #expect(await rig.status() == .caughtUp(lastCopy: t0))
     }
 
+    @Test func outerCancellationNeverEndsCaughtUp() async throws {
+        let drive = FakeSource(kinds: [.driveFile], scope: "drive")
+        let scanGate = Gate()
+        drive.beforeHanding.set { try await scanGate.wait() }
+        let rig = try Rig(items: threeItems(), sources: [drive])
+        defer { rig.cleanUp() }
+        // The last of Photos' items is held part way through its copy, and then finishes
+        // even though the run was cancelled meanwhile.
+        let copyHeld = Locked(false)
+        let copyGo = Locked(false)
+        rig.source.exportIgnoresCancellation.set(true)
+        rig.source.duringExport.set { item in
+            guard item.id == "c" else { return }
+            copyHeld.set(true)
+            while !copyGo.get() { await Task.yield() }
+        }
+        let caughtUp = Locked(false)
+        await rig.engine.setOnPublish { _, status in
+            if case .caughtUp = status { caughtUp.set(true) }
+        }
+        let engine = rig.engine
+        let run = Task { await engine.scanAndRun(full: false) }
+        #expect(await eventually { copyHeld.get() && scanGate.waiting == 1 })
+
+        // The task running the run is cancelled, not stopped through `stop()`. iCloud Drive's
+        // scan is cancelled with it and so ends, but it never finished: once the copy under
+        // way is done and nothing is left, the run must still not end caught up.
+        run.cancel()
+        #expect(await eventually {
+            rig.logged.get().contains("iCloud Drive: full scan stopped after 0 items; nothing marked removed")
+        })
+        copyGo.set(true)
+        await run.value
+        #expect(rig.source.exported.get() == ["a", "b", "c"])
+        #expect(!caughtUp.get())
+        #expect(!isCaughtUp(await rig.status()))
+    }
+
     @Test func cancelledScanRemovesNothing() async throws {
         let rig = try Rig(items: threeItems())
         defer { rig.cleanUp() }
@@ -1563,6 +1601,16 @@ private struct ByIDResolver: DestinationResolver {
         #expect(try other.ledger.stats(for: other.destination.id).removedAtSource == 0)
     }
 
+    /// An item of a Photos-like source: "<asset>#<resource type>" (1 is a photo).
+    private func asset(_ id: String, type: Int = 1, daysOld: Int) -> SourceItem {
+        item("\(id)#\(type)", daysOld: daysOld)
+    }
+
+    /// Assets a (newest), b and c, one photo each.
+    private func threeAssets() -> [SourceItem] {
+        [asset("b", daysOld: 2), asset("c", daysOld: 3), asset("a", daysOld: 1)]
+    }
+
     /// A rig whose only source can report its changes.
     private func trackingRig(_ items: [SourceItem]) throws -> (Rig, FakeTrackingSource) {
         let photos = FakeTrackingSource(scope: "library", items: items)
@@ -1571,7 +1619,7 @@ private struct ByIDResolver: DestinationResolver {
     }
 
     @Test func changesOnlyScanUpsertsAndRemoves() async throws {
-        let (rig, photos) = try trackingRig(threeItems())
+        let (rig, photos) = try trackingRig(threeAssets())
         defer { rig.cleanUp() }
         await rig.engine.scanAndRun(full: false)
         #expect(photos.inner.fullScans.get() == 1)
@@ -1583,14 +1631,14 @@ private struct ByIDResolver: DestinationResolver {
         rig.clock.set(t0.addingTimeInterval(86_400))
         photos.inner.items.set([])
         photos.token.set(Data("t2".utf8))
-        var edited = item("b", daysOld: 2)
+        var edited = asset("b", daysOld: 2)
         edited.fingerprint = "f-b2"
-        photos.changes.set((changed: [item("d", daysOld: 0), edited], goneIDPrefixes: ["c"]))
+        photos.changes.set((changed: [asset("d", daysOld: 0), edited], goneIDPrefixes: ["c#"]))
         await rig.engine.scanAndRun(full: false)
 
         #expect(photos.inner.fullScans.get() == 1)
         #expect(photos.askedSince.get() == [Data("t1".utf8)])
-        #expect(photos.inner.exported.get() == ["a", "b", "c", "d", "b"])
+        #expect(photos.inner.exported.get() == ["a#1", "b#1", "c#1", "d#1", "b#1"])
         let stats = try rig.ledger.stats(for: rig.destination.id)
         #expect(stats.removedAtSource == 1)
         #expect(stats.pending == 0)
@@ -1602,20 +1650,62 @@ private struct ByIDResolver: DestinationResolver {
         #expect(await rig.status() == .caughtUp(lastCopy: t0.addingTimeInterval(86_400)))
 
         // A scan of changes that fails removes nothing, and the token stays where it was.
-        photos.changes.set((changed: [], goneIDPrefixes: ["a"]))
+        photos.changes.set((changed: [], goneIDPrefixes: ["a#"]))
         photos.changesError.set(POSIXError(.EIO))
         await rig.engine.scanAndRun(full: false)
         #expect(try rig.ledger.stats(for: rig.destination.id).removedAtSource == 1)
         #expect(try rig.ledger.scanState(scope: "library").changeToken == Data("t2".utf8))
     }
 
+    @Test func goneAssetLeavesAssetsWhoseIdItBeginsAlone() async throws {
+        // "c" is a Live Photo (photo and paired video); "c2" is another asset whose id
+        // starts with "c".
+        let (rig, photos) = try trackingRig([asset("c", daysOld: 1), asset("c", type: 9, daysOld: 1),
+                                             asset("c2", daysOld: 2)])
+        defer { rig.cleanUp() }
+        await rig.engine.scanAndRun(full: false)
+        #expect(try rig.ledger.stats(for: rig.destination.id).copied == 3)
+
+        rig.clock.set(t0.addingTimeInterval(3_600))
+        photos.changes.set((changed: [], goneIDPrefixes: ["c#"]))
+        await rig.engine.scanAndRun(full: false)
+        #expect(photos.askedSince.get().count == 1)
+        #expect(try rig.ledger.stats(for: rig.destination.id).removedAtSource == 2)
+        #expect(try rig.ledger.scopeCounts(for: rig.destination.id) == [ScopeCount(scope: "library", total: 1, verified: 1)])
+    }
+
+    @Test func assetsWithNoFilesListedAreLeftAsTheyWere() async throws {
+        let (rig, photos) = try trackingRig(threeAssets())
+        defer { rig.cleanUp() }
+        await rig.engine.scanAndRun(full: false)
+        #expect(try rig.ledger.stats(for: rig.destination.id).copied == 3)
+
+        // A full scan finds "b" but its resources come back empty, and doesn't find "c" at
+        // all: only "c" is gone.
+        photos.inner.items.set([asset("a", daysOld: 1)])
+        photos.noFilesListed.set(["b"])
+        await rig.engine.scanAndRun(full: true)
+        #expect(photos.inner.fullScans.get() == 2)
+        #expect(try rig.ledger.stats(for: rig.destination.id).removedAtSource == 1)
+        #expect(try rig.ledger.scopeCounts(for: rig.destination.id) == [ScopeCount(scope: "library", total: 2, verified: 2)])
+        #expect(rig.logged.get().contains("library: 1 item had no files listed this time and was left as it was"))
+
+        // The same in a scan of changes, counted once per scan.
+        photos.noFilesListed.set(["a", "b"])
+        photos.changes.set((changed: [], goneIDPrefixes: []))
+        await rig.engine.scanAndRun(full: false)
+        #expect(photos.askedSince.get().count == 1)
+        #expect(try rig.ledger.stats(for: rig.destination.id).removedAtSource == 1)
+        #expect(rig.logged.get().contains("library: 2 items had no files listed this time and were left as they were"))
+    }
+
     @Test func expiredTokenFallsBackToFullScan() async throws {
-        let (rig, photos) = try trackingRig(threeItems())
+        let (rig, photos) = try trackingRig(threeAssets())
         defer { rig.cleanUp() }
         await rig.engine.scanAndRun(full: false)
 
         photos.changesError.set(ChangesUnavailable("expired"))
-        photos.inner.items.set([item("a", daysOld: 1), item("b", daysOld: 2), item("e", daysOld: 0)])
+        photos.inner.items.set([asset("a", daysOld: 1), asset("b", daysOld: 2), asset("e", daysOld: 0)])
         photos.token.set(Data("t2".utf8))
         rig.clock.set(t0.addingTimeInterval(3_600))
         await rig.engine.scanAndRun(full: false)
@@ -1623,7 +1713,7 @@ private struct ByIDResolver: DestinationResolver {
         #expect(photos.askedSince.get() == [Data("t1".utf8)])
         #expect(photos.inner.fullScans.get() == 2)
         #expect(try rig.ledger.stats(for: rig.destination.id).removedAtSource == 1)
-        #expect(photos.inner.exported.get().last == "e")
+        #expect(photos.inner.exported.get().last == "e#1")
         #expect(rig.logged.get().contains(
             "library: changes since the last scan aren't available (expired), scanning in full"))
         #expect(try rig.ledger.scanState(scope: "library").changeToken == Data("t2".utf8))
@@ -1642,7 +1732,7 @@ private struct ByIDResolver: DestinationResolver {
     }
 
     @Test func fullScanAtLeastWeekly() async throws {
-        let (rig, photos) = try trackingRig(threeItems())
+        let (rig, photos) = try trackingRig(threeAssets())
         defer { rig.cleanUp() }
         await rig.engine.scanAndRun(full: false)
         #expect(photos.inner.fullScans.get() == 1)

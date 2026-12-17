@@ -11,18 +11,22 @@ public final class FolderSource: Source, @unchecked Sendable {
 
     private let root: URL
     private let kind: ItemKind
+    /// Told, once per scan, what the scan left out, if anything.
+    private let log: (@Sendable (String) -> Void)?
     private let lock = NSLock()
     /// Ids of files that were cloud-only when export started.
     private var wasCloudOnly: Set<String> = []
 
     private static let resourceKeys: [URLResourceKey] = [
-        .isRegularFileKey, .isDirectoryKey, .fileSizeKey, .totalFileSizeKey, .contentModificationDateKey,
+        .isRegularFileKey, .isDirectoryKey, .isSymbolicLinkKey, .isHiddenKey, .fileSizeKey, .totalFileSizeKey,
+        .contentModificationDateKey,
     ]
 
-    public init(root: URL, kind: ItemKind, folderName: String?) {
+    public init(root: URL, kind: ItemKind, folderName: String?, log: (@Sendable (String) -> Void)? = nil) {
         precondition(kind != .folderFile || !(folderName ?? "").isEmpty, "a chosen folder needs a name")
         self.root = root
         self.kind = kind
+        self.log = log
         self.folderName = folderName
         self.kinds = [kind]
         self.scope = kind == .driveFile ? "drive" : "folder:\(folderName ?? "")"
@@ -55,37 +59,51 @@ public final class FolderSource: Source, @unchecked Sendable {
         let basePath = real.hasSuffix("/") ? real : real + "/"
         let label = folderName ?? "iCloud Drive"
         let firstFailure = FirstFailure()
-        func relativePath(_ url: URL) -> String {
-            url.path.hasPrefix(basePath) ? String(url.path.dropFirst(basePath.count)) : url.lastPathComponent
-        }
+        // Hidden files are left out here, not by the enumerator, so they can be counted.
         guard let walker = FileManager.default.enumerator(
             at: base, includingPropertiesForKeys: Self.resourceKeys,
-            options: [.skipsHiddenFiles], errorHandler: { url, _ in
-                firstFailure.record(relativePath(url))
+            options: [], errorHandler: { url, _ in
+                firstFailure.record((try? Self.relativePath(of: url.path, under: basePath)) ?? url.path)
                 return true
             }) else {
             throw SourceError.accessDenied(root.path)
         }
 
         var chunk = ChunkBuffer(emit)
+        var skipped = Skipped()
         while let url = walker.nextObject() as? URL {
             if cancelled.isSet { throw CancellationError() }
             let name = url.lastPathComponent
             if name.hasPrefix(".") || name == "Icon\r" {
-                walker.skipDescendants()
+                // Only ever for a folder: called after a file, the enumerator skips the
+                // next folder it finds instead.
+                if (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true { walker.skipDescendants() }
+                skipped.hidden += 1
                 continue
             }
             guard let values = try? url.resourceValues(forKeys: Set(Self.resourceKeys)) else {
-                firstFailure.record(relativePath(url))
+                firstFailure.record((try? Self.relativePath(of: url.path, under: basePath)) ?? url.path)
+                continue
+            }
+            if values.isHidden == true {
+                if values.isDirectory == true { walker.skipDescendants() }
+                skipped.hidden += 1
+                continue
+            }
+            if values.isSymbolicLink == true {
+                skipped.links += 1
                 continue
             }
             if values.isDirectory == true {
-                if url.pathExtension.lowercased() == "photoslibrary" { walker.skipDescendants() }
+                if url.pathExtension.lowercased() == "photoslibrary" {
+                    walker.skipDescendants()
+                    skipped.packages += 1
+                }
                 continue
             }
             guard values.isRegularFile == true else { continue }
 
-            let relative = relativePath(url)
+            let relative = try Self.relativePath(of: url.path, under: basePath)
             let folder = relative.split(separator: "/").dropLast().joined(separator: "/")
             let size = Int64(values.fileSize ?? values.totalFileSize ?? 0)
             let modified = values.contentModificationDate ?? Date(timeIntervalSince1970: 0)
@@ -95,7 +113,36 @@ public final class FolderSource: Source, @unchecked Sendable {
                 fingerprint: "\(size)-\(modified.timeIntervalSince1970)"))
         }
         chunk.flush()
+        if let summary = skipped.summary { log?("\(label): skipped \(summary)") }
         if let path = firstFailure.path { throw SourceError.accessDenied("\(label): \(path)") }
+    }
+
+    /// The path of a file the walk found, from the folder (`basePath` ends in "/"). Throws
+    /// for one outside it: its place in the archive can't be known, and its bare name would
+    /// put it in the wrong folder there.
+    static func relativePath(of path: String, under basePath: String) throws -> String {
+        guard path.hasPrefix(basePath), path.count > basePath.count else { throw OutsideTheFolder(path: path) }
+        return String(path.dropFirst(basePath.count))
+    }
+
+    struct OutsideTheFolder: Error, LocalizedError {
+        let path: String
+        var errorDescription: String? { "a file was found outside the folder: \(path)" }
+    }
+
+    /// What a scan left out, for its one line in the log.
+    private struct Skipped {
+        var hidden = 0
+        var links = 0
+        var packages = 0
+
+        /// "12 hidden files, 3 links", or nil if nothing was skipped.
+        var summary: String? {
+            let parts = [(hidden, "hidden file"), (links, "link"), (packages, "package")]
+                .filter { $0.0 > 0 }
+                .map { "\($0.0) \($0.1)\($0.0 == 1 ? "" : "s")" }
+            return parts.isEmpty ? nil : parts.joined(separator: ", ")
+        }
     }
 
     /// Bytes read from the file per write to the sink.

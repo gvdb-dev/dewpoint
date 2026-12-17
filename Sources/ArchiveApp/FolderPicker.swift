@@ -58,17 +58,19 @@ final class SourceAccess: @unchecked Sendable {
         }
         for url in old { url.stopAccessingSecurityScopedResource() }
 
+        let log = log
+        let logLine: @Sendable (String) -> Void = { line in log.write(line) }
         var sources: [any Source] = []
         if settings.photosOn {
             sources.append(PhotosSource(includeShared: settings.sharedAlbumsOn))
         }
         if settings.driveOn, let drive = settings.drive {
-            sources.append(BookmarkedFolderSource(kind: .driveFile, folderName: nil) { [self] in
+            sources.append(BookmarkedFolderSource(kind: .driveFile, folderName: nil, log: logLine) { [self] in
                 try open(drive, label: "iCloud Drive", renewed: renewed)
             })
         }
         for folder in ProLimits.usableFolders(settings.folders, isPro: isPro) where folder.isOn {
-            sources.append(BookmarkedFolderSource(kind: .folderFile, folderName: folder.name) { [self] in
+            sources.append(BookmarkedFolderSource(kind: .folderFile, folderName: folder.name, log: logLine) { [self] in
                 try open(folder, label: folder.name, renewed: renewed)
             })
         }

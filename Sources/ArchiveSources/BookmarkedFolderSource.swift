@@ -13,12 +13,15 @@ public final class BookmarkedFolderSource: Source, @unchecked Sendable {
 
     private let kind: ItemKind
     private let resolve: @Sendable () throws -> URL
+    private let log: (@Sendable (String) -> Void)?
     private let lock = NSLock()
     private var folder: FolderSource?
 
     /// `resolve` resolves the bookmark (with its security-scoped access started) and
-    /// returns the folder, or throws why not.
-    public init(kind: ItemKind, folderName: String?, resolve: @escaping @Sendable () throws -> URL) {
+    /// returns the folder, or throws why not. `log` is told what each scan left out.
+    public init(kind: ItemKind, folderName: String?, log: (@Sendable (String) -> Void)? = nil,
+                resolve: @escaping @Sendable () throws -> URL) {
+        self.log = log
         self.kind = kind
         self.folderName = folderName
         self.kinds = [kind]
@@ -56,7 +59,7 @@ public final class BookmarkedFolderSource: Source, @unchecked Sendable {
         } catch {
             throw Self.isNotFound(error) ? SourceError.gone(label) : SourceError.accessDenied(label)
         }
-        let made = FolderSource(root: url, kind: kind, folderName: folderName)
+        let made = FolderSource(root: url, kind: kind, folderName: folderName, log: log)
         lock.withLock { folder = made }
         return made
     }

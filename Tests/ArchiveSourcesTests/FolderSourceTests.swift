@@ -187,3 +187,63 @@ private final class ChunkCounter: ScanSink, @unchecked Sendable {
     task.cancel()
     await #expect(throws: CancellationError.self) { _ = try await task.value }
 }
+
+@Test func relativePathIsUnderTheFolder() throws {
+    #expect(try FolderSource.relativePath(of: "/base/Work/a.txt", under: "/base/") == "Work/a.txt")
+}
+
+@Test func fileOutsideTheFolderFailsRatherThanLosingItsFolders() {
+    // Falling back to the bare name would copy it to the wrong place in the archive.
+    #expect(throws: (any Error).self) { try FolderSource.relativePath(of: "/elsewhere/Work/a.txt", under: "/base/") }
+}
+
+@Test func scanLogsWhatItSkipped() async throws {
+    let root = try makeTree()
+    defer { try? FileManager.default.removeItem(at: root) }
+    try write("x", root, ".DS_Store")
+    try write("x", root, "Icon\r")
+    try write("x", root, ".hidden/inner.txt")
+    try write("x", root, "flagged.txt")
+    #expect(chflags(root.appending(path: "flagged.txt").path, UInt32(UF_HIDDEN)) == 0)
+    try write("x", root, "Pictures/My.photoslibrary/original.jpg")
+    try write("x", root, "keep.txt")
+    try FileManager.default.createSymbolicLink(at: root.appending(path: "link.txt"),
+                                               withDestinationURL: root.appending(path: "keep.txt"))
+    let lines = LockedLines()
+    let source = FolderSource(root: root, kind: .folderFile, folderName: "Scans", log: { lines.add($0) })
+    let ids = try await source.scan().map(\.id)
+    #expect(ids == ["folder:Scans/keep.txt"])
+    #expect(lines.all == ["Scans: skipped 4 hidden files, 1 link, 1 package"])
+}
+
+@Test func scanWithNothingSkippedLogsNothing() async throws {
+    let root = try makeTree()
+    defer { try? FileManager.default.removeItem(at: root) }
+    try write("x", root, "keep.txt")
+    let lines = LockedLines()
+    let source = FolderSource(root: root, kind: .driveFile, folderName: nil, log: { lines.add($0) })
+    _ = try await source.scan()
+    #expect(lines.all.isEmpty)
+}
+
+private final class LockedLines: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lines: [String] = []
+    var all: [String] { lock.withLock { lines } }
+    func add(_ line: String) { lock.withLock { lines.append(line) } }
+}
+
+@Test func skippedFileNeverHidesAFolderAfterIt() async throws {
+    // A folder's custom icon file (Icon\r) is skipped; that must not skip the next folder.
+    let root = try makeTree()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let folders = ["A", "B", "C", "D", "E", "F", "G"]
+    try write("x", root, "Icon\r")
+    for folder in folders {
+        try write("x", root, "\(folder)/Icon\r")
+        try write("x", root, "\(folder)/\(folder).txt")
+    }
+    let source = FolderSource(root: root, kind: .folderFile, folderName: "Scans")
+    let ids = try await source.scan().map(\.id).sorted()
+    #expect(ids == folders.map { "folder:Scans/\($0)/\($0).txt" })
+}

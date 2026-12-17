@@ -255,7 +255,7 @@ import Testing
         try ledger.markUnreadable(relativePath: "Photos/a.jpg", for: "A", reason: "Couldn't be read to check it.", at: t0)
         #expect(try ledger.problems(for: "A").map(\.reason) == ["Couldn't be read to check it."])
         #expect(try ledger.pending(for: "A", limit: 10).isEmpty)
-        #expect(try ledger.auditDueCount(for: "A", before: t0) == 2)
+        #expect(try ledger.auditDueCount(for: "A", before: t0.addingTimeInterval(1)) == 2)
 
         // Bad: listed and re-queued.
         try ledger.markAudited(relativePath: "Photos/b.jpg", for: "A", ok: false, reason: "Missing.", at: t0)
@@ -314,15 +314,17 @@ import Testing
         #expect(ScopeCount(scope: "drive", total: 0, verified: 0).summary == "0 of 0 copied and verified")
     }
 
-    @Test func auditIsDueWhenNeverCheckedOrCheckedOver30DaysAgo() throws {
+    @Test func auditIsDue30DaysAfterTheLastCheckOrTheCopy() throws {
         let ledger = try memory()
-        let items = [item("never"), item("recent"), item("old")]
+        let items = [item("never"), item("recent"), item("old"), item("fresh")]
         try ledger.recordScan(items, scope: "photos", at: t0)
-        for i in items {
-            try ledger.markCopied(i, to: "A", result: result("Photos/\(i.id).jpg", sha: "sha-\(i.id)"), at: t0)
-        }
         let day: TimeInterval = 86_400
         let now = t0.addingTimeInterval(100 * day)
+        for i in items.prefix(3) {
+            try ledger.markCopied(i, to: "A", result: result("Photos/\(i.id).jpg", sha: "sha-\(i.id)"), at: t0)
+        }
+        // Read back when it was written, a day ago: not due until 30 days after that.
+        try ledger.markCopied(items[3], to: "A", result: result("Photos/fresh.jpg"), at: now.addingTimeInterval(-day))
         try ledger.markAudited(relativePath: "Photos/recent.jpg", for: "A", ok: true, at: now.addingTimeInterval(-29 * day))
         try ledger.markAudited(relativePath: "Photos/old.jpg", for: "A", ok: true, at: now.addingTimeInterval(-31 * day))
         let cutoff = now.addingTimeInterval(-Auditor.recheckInterval)

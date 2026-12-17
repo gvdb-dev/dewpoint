@@ -869,8 +869,6 @@ private struct Rig {
         await rig.engine.scanAll()
         await rig.engine.runOnce(full: false)
         #expect(await rig.status() == .caughtUp(lastCopy: t0))
-        // Every copy was checked once the run was caught up.
-        #expect(try rig.ledger.auditDueCount(for: rig.destination.id, before: t0) == 0)
         #expect(await rig.engine.reports[rig.destination.id]?.auditDue == 0)
 
         // A month later, one file has gone bad on the NAS.
@@ -886,7 +884,8 @@ private struct Rig {
         #expect(rig.exists(".versions/\(path(b))"))
         #expect(await rig.status() == .caughtUp(lastCopy: t0.addingTimeInterval(31 * 86_400)))
         #expect(try rig.ledger.problems(for: rig.destination.id).isEmpty)
-        #expect(await rig.engine.reports[rig.destination.id]?.auditDue == 1)
+        // All checked; the new copy of b was read back when written, so it is not due either.
+        #expect(await rig.engine.reports[rig.destination.id]?.auditDue == 0)
     }
 
     @Test func noAuditUntilCaughtUp() async throws {
@@ -897,8 +896,9 @@ private struct Rig {
         }
         await rig.engine.scanAll()
         await rig.engine.runOnce(full: false)
+        rig.clock.set(t0.addingTimeInterval(31 * 86_400))
+        await rig.engine.runOnce(full: false)
         #expect(await rig.status() == .copying(remaining: 1, eta: nil))
-        #expect(try rig.ledger.auditDueCount(for: rig.destination.id, before: t0) == 2)
         #expect(await rig.engine.reports[rig.destination.id]?.auditDue == 2)
     }
 
@@ -1004,7 +1004,7 @@ private struct Rig {
         await rig.engine.runOnce(full: false)
         let updated = try String(contentsOf: rig.root.appendingPathComponent("SHA256SUMS"), encoding: .utf8)
         #expect(updated.split(separator: "\n").count == 6)
-        #expect(rig.exists(".versions/SHA256SUMS"))
+        #expect(!rig.exists(".versions"))
     }
 
     @Test func sumsWaitUntilCaughtUp() async throws {
@@ -1030,7 +1030,95 @@ private struct Rig {
         photos.lists.set(["Trip": ["notCopied"], "Nothing yet": []])
         await rig.engine.runOnce(full: false)
         #expect(try Data(contentsOf: rig.root.appendingPathComponent("Albums/Trip.txt")).isEmpty)
-        #expect(rig.exists(".versions/Albums/Trip.txt"))
+        #expect(!rig.exists(".versions"))
         #expect(!rig.exists("Albums/Nothing yet.txt"))
+    }
+
+    @Test func newCopiesAreNotDueForThirtyDays() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        let reads = Locked(0)
+        await rig.engine.setBeforeAuditCheck { reads.update { $0 += 1 } }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.engine.reports[rig.destination.id]?.auditDue == 0)
+        rig.clock.set(t0.addingTimeInterval(29 * 86_400))
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(reads.get() == 0)
+        #expect(await rig.engine.reports[rig.destination.id]?.auditDue == 0)
+
+        rig.clock.set(t0.addingTimeInterval(31 * 86_400))
+        await rig.engine.scanAll()
+        #expect(await rig.engine.reports[rig.destination.id]?.auditDue == 3)
+        await rig.engine.runOnce(full: false)
+        #expect(reads.get() == 3)
+        #expect(await rig.engine.reports[rig.destination.id]?.auditDue == 0)
+    }
+
+    @Test func auditRunsInSlices() async throws {
+        let items = (1...5).map { item("i\($0)", daysOld: $0) }
+        let rig = try Rig(items: items)
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        rig.clock.set(t0.addingTimeInterval(31 * 86_400))
+        // Each file takes 6 minutes to check, so a 15-minute slice holds three.
+        let clock = rig.clock
+        let checked = Locked(0)
+        await rig.engine.setBeforeAuditCheck {
+            checked.update { $0 += 1 }
+            clock.update { $0 = $0.addingTimeInterval(6 * 60) }
+        }
+        await rig.engine.runOnce(full: false)
+        #expect(checked.get() == 3)
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
+        #expect(await rig.engine.reports[rig.destination.id]?.auditDue == 2)
+
+        // New items are copied first, then the check goes on with the files still due.
+        rig.source.items.update { $0.append(item("new", daysOld: 0)) }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(rig.source.exported.get().last == "new")
+        #expect(checked.get() == 5)
+        #expect(await rig.engine.reports[rig.destination.id]?.auditDue == 0)
+    }
+
+    @Test func stopDuringAuditStopsTheEngine() async throws {
+        let other = Destination(id: "E", name: "Other", bookmark: Data())
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        let otherRoot = rig.root.appendingPathComponent("other", isDirectory: true)
+        try FileManager.default.createDirectory(at: otherRoot, withIntermediateDirectories: true)
+        let roots = [rig.destination.id: rig.root, other.id: otherRoot]
+        let engine = Engine(ledger: rig.ledger, sources: [rig.source], destinations: [rig.destination, other],
+                            resolver: ByIDResolver(roots: roots), disk: rig.disk, now: { [clock = rig.clock] in clock.get() })
+        await engine.scanAll()
+        await engine.runOnce(full: false)
+        rig.clock.set(t0.addingTimeInterval(31 * 86_400))
+        let checked = Locked(0)
+        await engine.setBeforeAuditCheck {
+            if checked.update({ n -> Int in n += 1; return n }) == 2 { await engine.stop() }
+        }
+        await engine.runOnce(full: false)
+        // One file checked, then the stop: the rest of D and all of E stay due.
+        let cutoff = t0.addingTimeInterval(31 * 86_400 - Auditor.recheckInterval)
+        #expect(try rig.ledger.auditDueCount(for: rig.destination.id, before: cutoff) == 2)
+        #expect(try rig.ledger.auditDueCount(for: other.id, before: cutoff) == 3)
+        #expect(checked.get() == 2)
+
+        // The next run carries on.
+        await engine.setBeforeAuditCheck(nil)
+        await engine.runOnce(full: false)
+        #expect(try rig.ledger.auditDueCount(for: rig.destination.id, before: cutoff) == 0)
+        #expect(try rig.ledger.auditDueCount(for: other.id, before: cutoff) == 0)
+    }
+}
+
+/// Resolves each destination to its own folder.
+private struct ByIDResolver: DestinationResolver {
+    let roots: [DestinationID: URL]
+    func resolve(_ d: Destination) async -> Result<URL, DestinationProblem> {
+        roots[d.id].map { .success($0) } ?? .failure(.away)
     }
 }

@@ -267,15 +267,15 @@ public final class Ledger: @unchecked Sendable {
         }
     }
 
-    /// Copies that are believed good and due a check: never checked, or last checked
-    /// before `cutoff`. Never-checked first, then oldest check first.
+    /// Copies that are believed good and due a check: last checked, or if never checked
+    /// copied (a copy is read back as it is written), before `cutoff`. Oldest first.
     public func auditDue(for destination: DestinationID, before cutoff: Date,
                          limit: Int = Int.max) throws -> [(relativePath: String, sha256: String)] {
         try queue.sync {
             try query("""
                 SELECT path, sha256 FROM copies
-                WHERE destination = ? AND fingerprint IS NOT NULL AND (audited_at IS NULL OR audited_at < ?)
-                ORDER BY audited_at IS NOT NULL, audited_at, copied_at, path
+                WHERE destination = ? AND fingerprint IS NOT NULL AND COALESCE(audited_at, copied_at) < ?
+                ORDER BY COALESCE(audited_at, copied_at), path
                 LIMIT ?
                 """, [.text(destination), .real(cutoff.timeIntervalSince1970), .int(Int64(limit))]) {
                 (relativePath: $0.text(0), sha256: $0.text(1))
@@ -287,7 +287,7 @@ public final class Ledger: @unchecked Sendable {
         try queue.sync {
             Int(try query("""
                 SELECT COUNT(*) FROM copies
-                WHERE destination = ? AND fingerprint IS NOT NULL AND (audited_at IS NULL OR audited_at < ?)
+                WHERE destination = ? AND fingerprint IS NOT NULL AND COALESCE(audited_at, copied_at) < ?
                 """, [.text(destination), .real(cutoff.timeIntervalSince1970)]) { $0.int(0) }.first ?? 0)
         }
     }

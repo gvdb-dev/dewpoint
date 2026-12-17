@@ -1,7 +1,8 @@
 import Foundation
 
-/// A checksum pass over files already copied: every copy that was never checked, or not in
-/// the last 30 days, is read back from the destination with caching off and hashed. A file
+/// A checksum pass over files already copied: every copy not checked (or, if never checked,
+/// not copied) in the last 30 days is read back from the destination with caching off and
+/// hashed. A file
 /// that reads fine but no longer matches, or has gone missing while the destination is
 /// present, is marked bad, which makes the item pending again. A file that can't be read
 /// is listed as a problem and tried again next time. A destination that goes away stops the
@@ -35,30 +36,34 @@ public struct Auditor: Sendable {
         return isMissing(error) ? .missing : .unreadable
     }
 
-    /// Checks every copy due at this destination, oldest check first. `shouldStop` is asked
-    /// before each file. Throws `WriteError.destinationGone` if the destination goes, and
+    /// Checks the copies due at this destination, oldest first. No file is started once
+    /// `timeLimit` has passed since the start (by the injected clock), and `shouldStop` is
+    /// asked before each file; the rest stays due for the next run. Throws
+    /// `WriteError.destinationGone` if the destination goes, and
     /// `WriteError.cachingUnsupported` if it can't be read uncached; files already judged
     /// keep their verdicts.
-    public func run(destination: DestinationID, root: URL,
+    public func run(destination: DestinationID, root: URL, timeLimit: TimeInterval = .infinity,
                     shouldStop: @escaping @Sendable () async -> Bool = { false })
         async throws -> (checked: Int, bad: [String], unreadable: [String]) {
         try await run(destination: destination, root: root, reader: SafeWriter(root: root, now: now),
-                      shouldStop: shouldStop)
+                      timeLimit: timeLimit, shouldStop: shouldStop)
     }
 
     /// As `run`, reading through `reader` (the engine's writer, so tests can change how it
     /// turns caching off).
-    func run(destination: DestinationID, root: URL, reader: SafeWriter,
+    func run(destination: DestinationID, root: URL, reader: SafeWriter, timeLimit: TimeInterval = .infinity,
              shouldStop: @escaping @Sendable () async -> Bool = { false })
         async throws -> (checked: Int, bad: [String], unreadable: [String]) {
         guard Self.rootExists(root) else { throw WriteError.destinationGone }
         var checked = 0
         var bad: [String] = []
         var unreadable: [String] = []
-        let cutoff = now().addingTimeInterval(-Self.recheckInterval)
+        let started = now()
+        let cutoff = started.addingTimeInterval(-Self.recheckInterval)
 
         for candidate in try ledger.auditDue(for: destination, before: cutoff) {
             try Task.checkCancellation()
+            if now().timeIntervalSince(started) >= timeLimit { break }
             if await shouldStop() { break }
             let url = root.appendingPathComponent(candidate.relativePath)
             var problem: String?

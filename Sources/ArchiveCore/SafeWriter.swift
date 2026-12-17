@@ -22,8 +22,9 @@ public enum WriteError: Error, Equatable {
 /// The only way files reach the destination. Content is written to a hidden temp file
 /// next to the target, hashed as it is written, then read back from the destination with
 /// caching off and hashed again. Only when both hashes match is the temp file renamed into
-/// place, so a half-written or damaged file never has a real name. A file that is replaced
-/// is moved to `.versions`, never deleted.
+/// place, so a half-written or damaged file never has a real name. A user's file that is
+/// replaced is moved to `.versions`, never deleted; a file the app makes itself (album
+/// lists, `SHA256SUMS`) is replaced in place.
 public struct SafeWriter: Sendable {
     static let partialPrefix = ".partial-"
     static let chunkSize = 1_048_576
@@ -47,6 +48,11 @@ public struct SafeWriter: Sendable {
     /// does not give back the bytes it was given.
     public func write(relativePath: String, expectedSize: Int64?,
                       produce: (ByteSink) async throws -> Void) async throws -> WriteResult {
+        try await write(relativePath: relativePath, expectedSize: expectedSize, keepPrevious: true, produce: produce)
+    }
+
+    private func write(relativePath: String, expectedSize: Int64?, keepPrevious: Bool,
+                       produce: (ByteSink) async throws -> Void) async throws -> WriteResult {
         guard rootExists() else { throw WriteError.destinationGone }
         let fm = FileManager.default
         let target = root.appendingPathComponent(relativePath)
@@ -73,6 +79,12 @@ public struct SafeWriter: Sendable {
             guard readBack.size == written.size, readBack.hash == written.hash else {
                 throw WriteError.verifyFailed
             }
+            if !keepPrevious {
+                // rename(2) swaps the checked temp file in at once, over the old one.
+                guard rename(temp.path, target.path) == 0 else { throw POSIXError.current() }
+                return WriteResult(relativePath: relativePath, size: written.size, sha256: written.hash,
+                                   versionedPrevious: nil)
+            }
             return try place(temp: temp, at: target, relativePath: relativePath,
                              size: written.size, hash: written.hash)
         } catch {
@@ -83,8 +95,9 @@ public struct SafeWriter: Sendable {
     }
 
     /// Writes `data` only if the file there now holds something else (or nothing), through
-    /// the same verified path as `write`. Used for files the app makes itself, such as
-    /// album lists.
+    /// the same verified temp file as `write`. For files the app makes itself, such as album
+    /// lists and `SHA256SUMS`: they can be made again at any time, so the old one is replaced
+    /// in place rather than kept in `.versions`.
     @discardableResult
     public func writeIfChanged(relativePath: String, data: Data) async throws -> WriteResult {
         guard rootExists() else { throw WriteError.destinationGone }
@@ -99,7 +112,7 @@ public struct SafeWriter: Sendable {
         } catch {
             throw failure(error)
         }
-        return try await write(relativePath: relativePath, expectedSize: Int64(data.count)) { sink in
+        return try await write(relativePath: relativePath, expectedSize: Int64(data.count), keepPrevious: false) { sink in
             try sink.write(data)
         }
     }

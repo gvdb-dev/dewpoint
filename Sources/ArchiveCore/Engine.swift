@@ -18,6 +18,9 @@ public actor Engine {
     static let failureLimit = 5
     /// Copies that read back wrong, in one run of a destination, that stop it.
     static let verifyFailureLimit = 3
+    /// The most time one caught-up run spends checking copies, so new copies and other
+    /// destinations come first; the next caught-up run goes on where it stopped.
+    static let auditSlice: TimeInterval = 15 * 60
     /// Copied files checked between yields during a full re-check.
     static let checkChunk = 500
     /// The remaining count and estimate are refreshed at most this often during a run.
@@ -52,6 +55,8 @@ public actor Engine {
     private var beforeReadBack: (@Sendable (URL) throws -> Void)?
     /// For tests: replaces every writer's `SafeWriter.turnOffCaching`.
     private var turnOffCaching: (@Sendable (Int32) -> Int32)?
+    /// For tests: runs before each file the audit checks.
+    private var beforeAuditCheck: (@Sendable () async -> Void)?
 
     private enum Outcome {
         case copied
@@ -100,6 +105,17 @@ public actor Engine {
     /// For tests: how each writer turns caching off before a read-back.
     func setTurnOffCaching(_ body: (@Sendable (Int32) -> Int32)?) {
         turnOffCaching = body
+    }
+
+    /// For tests: runs before each file the audit checks (and before it asks whether to stop).
+    func setBeforeAuditCheck(_ hook: (@Sendable () async -> Void)?) {
+        beforeAuditCheck = hook
+    }
+
+    /// Asked by the audit before each file.
+    private func auditShouldStop() async -> Bool {
+        if let beforeAuditCheck { await beforeAuditCheck() }
+        return stopRequested
     }
 
     private func makeWriter(root: URL) -> SafeWriter {
@@ -189,8 +205,8 @@ public actor Engine {
     // MARK: Once caught up
 
     /// For a destination whose run ended caught up: writes the album lists and
-    /// `SHA256SUMS`, then checks every copy that is due. Copies found bad are copied again
-    /// straight away.
+    /// `SHA256SUMS`, then checks the copies that are due, for at most `auditSlice`. Copies
+    /// found bad are copied again straight away.
     private func finish(_ destination: Destination, albums: [(file: String, ids: [String])]) async {
         guard case .success(let root) = await resolver.resolve(destination) else { return }
         let writer = makeWriter(root: root)
@@ -202,8 +218,9 @@ public actor Engine {
         let auditor = Auditor(ledger: ledger, now: now)
         let bad: [String]
         do {
-            bad = try await auditor.run(destination: destination.id, root: root, reader: writer) { [weak self] in
-                await self?.stopRequested ?? true
+            bad = try await auditor.run(destination: destination.id, root: root, reader: writer,
+                                        timeLimit: Self.auditSlice) { [weak self] in
+                await self?.auditShouldStop() ?? true
             }.bad
         } catch WriteError.cachingUnsupported {
             publish(Self.cachingUnsupportedStatus(destination), for: destination.id)

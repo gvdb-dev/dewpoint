@@ -5,6 +5,8 @@ import Testing
 
 @Suite struct AuditorTests {
     let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+    /// When files copied at t0 are first due a check.
+    var later: Date { t0.addingTimeInterval(31 * 86_400) }
 
     final class Env {
         let root: URL
@@ -41,7 +43,7 @@ import Testing
         flipped[10] ^= 0xFF
         try flipped.write(to: env.root.appendingPathComponent(bad))
 
-        let result = try await Auditor(ledger: env.ledger, now: { t0 }).run(destination: "A", root: env.root)
+        let result = try await Auditor(ledger: env.ledger, now: { later }).run(destination: "A", root: env.root)
         #expect(result.checked == 2)
         #expect(result.bad == [bad])
         #expect(try env.ledger.pending(for: "A", limit: 10).map(\.id) == ["bad"])
@@ -52,7 +54,7 @@ import Testing
         let env = try Env()
         let path = try add(env, "gone", Data(repeating: 3, count: 10))
         try FileManager.default.removeItem(at: env.root.appendingPathComponent(path))
-        let result = try await Auditor(ledger: env.ledger, now: { t0 }).run(destination: "A", root: env.root)
+        let result = try await Auditor(ledger: env.ledger, now: { later }).run(destination: "A", root: env.root)
         #expect(result.bad == [path])
     }
 
@@ -78,19 +80,44 @@ import Testing
     @Test func checksEveryDueFileInOnePass() async throws {
         let env = try Env()
         for i in 0..<20 { try add(env, "f\(i)", Data(repeating: UInt8(i), count: 100_000)) }
-        let result = try await Auditor(ledger: env.ledger, now: { t0 }).run(destination: "A", root: env.root)
+        let result = try await Auditor(ledger: env.ledger, now: { later }).run(destination: "A", root: env.root)
         #expect(result.checked == 20)
+    }
+
+    @Test func newCopiesAreNotDueForThirtyDays() async throws {
+        let env = try Env()
+        try add(env, "a", Data(repeating: 1, count: 10))
+        let early = try await Auditor(ledger: env.ledger, now: { t0.addingTimeInterval(29 * 86_400) })
+            .run(destination: "A", root: env.root)
+        #expect(early.checked == 0)
+        let due = try await Auditor(ledger: env.ledger, now: { later }).run(destination: "A", root: env.root)
+        #expect(due.checked == 1)
+    }
+
+    @Test func auditStopsAtTheEndOfItsSlice() async throws {
+        let env = try Env()
+        for i in 0..<5 { try add(env, "f\(i)", Data(repeating: UInt8(i), count: 10)) }
+        let clock = Locked(later)
+        let auditor = Auditor(ledger: env.ledger, now: { clock.get() })
+        // Each file takes 6 minutes: a 15-minute slice starts three.
+        let first = try await auditor.run(destination: "A", root: env.root, timeLimit: 15 * 60) {
+            clock.update { $0 = $0.addingTimeInterval(6 * 60) }
+            return false
+        }
+        #expect(first.checked == 3)
+        let second = try await auditor.run(destination: "A", root: env.root, timeLimit: 15 * 60) { false }
+        #expect(second.checked == 2)
     }
 
     @Test func auditStopsWhenAsked() async throws {
         let env = try Env()
         for i in 0..<4 { try add(env, "f\(i)", Data(repeating: UInt8(i), count: 10)) }
         let asked = Locked(0)
-        let result = try await Auditor(ledger: env.ledger, now: { t0 }).run(destination: "A", root: env.root) {
+        let result = try await Auditor(ledger: env.ledger, now: { later }).run(destination: "A", root: env.root) {
             asked.update { n -> Int in n += 1; return n } > 2
         }
         #expect(result.checked == 2)
-        #expect(try env.ledger.auditDueCount(for: "A", before: t0.addingTimeInterval(-Auditor.recheckInterval)) == 2)
+        #expect(try env.ledger.auditDueCount(for: "A", before: later.addingTimeInterval(-Auditor.recheckInterval)) == 2)
     }
 
     @Test func readsWithCachingOff() async throws {
@@ -99,11 +126,11 @@ import Testing
         var reader = SafeWriter(root: env.root)
         reader.turnOffCaching = { _ in -1 }
         await #expect(throws: WriteError.cachingUnsupported) {
-            try await Auditor(ledger: env.ledger, now: { t0 }).run(destination: "A", root: env.root, reader: reader)
+            try await Auditor(ledger: env.ledger, now: { later }).run(destination: "A", root: env.root, reader: reader)
         }
         // Nothing is judged when the destination can't be read uncached.
         #expect(try env.ledger.problems(for: "A").isEmpty)
-        #expect(try env.ledger.auditDueCount(for: "A", before: t0) == 1)
+        #expect(try env.ledger.auditDueCount(for: "A", before: later) == 1)
     }
 
     @Test func auditStopsWhenNASGoes() async throws {
@@ -111,7 +138,7 @@ import Testing
         try add(env, "a", Data(repeating: 1, count: 10))
         try FileManager.default.removeItem(at: env.root)
         await #expect(throws: WriteError.destinationGone) {
-            try await Auditor(ledger: env.ledger, now: { t0 }).run(destination: "A", root: env.root)
+            try await Auditor(ledger: env.ledger, now: { later }).run(destination: "A", root: env.root)
         }
         #expect(try env.ledger.pending(for: "A", limit: 10).isEmpty)
     }
@@ -124,7 +151,7 @@ import Testing
         try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: lockedURL.path)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: lockedURL.path) }
 
-        let first = try await Auditor(ledger: env.ledger, now: { t0 }).run(destination: "A", root: env.root)
+        let first = try await Auditor(ledger: env.ledger, now: { later }).run(destination: "A", root: env.root)
         #expect(first.unreadable == [locked])
         #expect(first.checked == 1)
         #expect(first.bad.isEmpty)
@@ -133,11 +160,11 @@ import Testing
         let problems = try env.ledger.problems(for: "A")
         #expect(problems.map(\.name) == ["a-locked.jpg"])
         #expect(problems.first?.reason.hasPrefix("Couldn't be read to check it") == true)
-        #expect(try env.ledger.auditDueCount(for: "A", before: t0.addingTimeInterval(-Auditor.recheckInterval)) == 1)
+        #expect(try env.ledger.auditDueCount(for: "A", before: later.addingTimeInterval(-Auditor.recheckInterval)) == 1)
 
         // Once it can be read and matches, the problem goes.
         try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: lockedURL.path)
-        let second = try await Auditor(ledger: env.ledger, now: { t0 }).run(destination: "A", root: env.root)
+        let second = try await Auditor(ledger: env.ledger, now: { later }).run(destination: "A", root: env.root)
         #expect(second.checked == 1)
         #expect(try env.ledger.problems(for: "A").isEmpty)
     }
@@ -148,7 +175,7 @@ import Testing
         let gone = try add(env, "gone", Data(repeating: 2, count: 10))
         try flipFirstByte(env.root.appendingPathComponent(changed))
         try FileManager.default.removeItem(at: env.root.appendingPathComponent(gone))
-        let result = try await Auditor(ledger: env.ledger, now: { t0 }).run(destination: "A", root: env.root)
+        let result = try await Auditor(ledger: env.ledger, now: { later }).run(destination: "A", root: env.root)
         #expect(Set(result.bad) == [changed, gone])
         let reasons = Dictionary(uniqueKeysWithValues: try env.ledger.problems(for: "A").map { ($0.name, $0.reason) })
         #expect(reasons["changed.jpg"] == "Didn't match its checksum when checked. Copying it again.")

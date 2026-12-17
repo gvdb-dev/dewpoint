@@ -275,9 +275,27 @@ private struct Boom: Error {}
 
         let changed = try await writer.writeIfChanged(relativePath: "Albums/Trip.txt", data: Data("a\nb\n".utf8))
         #expect(readBacks.get() == 2)
-        #expect(changed.versionedPrevious == ".versions/Albums/Trip.txt/2026-12-17 090503 Trip.txt")
+        #expect(changed.versionedPrevious == nil)
         #expect(try String(contentsOf: root.appendingPathComponent("Albums/Trip.txt"), encoding: .utf8) == "a\nb\n")
         #expect(partials(in: root).isEmpty)
+    }
+
+    @Test func appFilesAreNotVersioned() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let writer = SafeWriter(root: root, now: { utc("2026-12-17T09:05:03Z") })
+        try await writer.writeIfChanged(relativePath: "SHA256SUMS", data: Data("one\n".utf8))
+        let changed = try await writer.writeIfChanged(relativePath: "SHA256SUMS", data: Data("one\ntwo\n".utf8))
+        // Replaced in place, still through a verified temp file, with no old version kept.
+        #expect(changed.versionedPrevious == nil)
+        #expect(try String(contentsOf: root.appendingPathComponent("SHA256SUMS"), encoding: .utf8) == "one\ntwo\n")
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(".versions").path))
+        #expect(partials(in: root).isEmpty)
+
+        // A user file at the same writer still keeps its old version.
+        _ = try await writer.write(relativePath: "Drive/n.txt", expectedSize: 1) { try $0.write(Data("a".utf8)) }
+        let user = try await writer.write(relativePath: "Drive/n.txt", expectedSize: 1) { try $0.write(Data("b".utf8)) }
+        #expect(user.versionedPrevious == ".versions/Drive/n.txt/2026-12-17 090503 n.txt")
     }
 
     @Test func writeIfChangedIsVerified() async throws {

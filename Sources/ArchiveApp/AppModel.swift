@@ -193,18 +193,18 @@ final class AppModel {
         log.write("Run started (\(reason)\(full ? ", checking everything" : ""))")
         let activity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiated, .idleSystemSleepDisabled], reason: "DewPoint is copying to your archive")
+        // The engine says "checking" before the first poll, so an old "caught up" is never
+        // shown once the run has begun; from then on its words are the freshest.
+        await engine.showChecking()
+        phase = .copying
         let poller = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.poll(engine)
                 try? await Task.sleep(for: .seconds(1))
             }
         }
-        await engine.scanAll()
-        if let counts = await engine.reports.values.first?.scopeCounts {
-            log.write("Scanned: " + counts.map { "\(StatusWords.scopeName($0.scope)) \($0.total)" }.joined(separator: ", "))
-        }
-        phase = .copying
-        if !stopWanted { await engine.runOnce(full: full) }
+        // Each source is scanned on its own, and copying starts on what is known at once.
+        if !stopWanted { await engine.scanAndRun(full: full) }
         poller.cancel()
         ProcessInfo.processInfo.endActivity(activity)
         phase = .idle

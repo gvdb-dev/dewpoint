@@ -50,11 +50,40 @@ final class FakeSource: Source, @unchecked Sendable {
         self.items = Locked(items)
     }
 
-    func scan() async throws -> [SourceItem] {
+    /// Items per chunk handed to the sink; `ScanChunk.size` unless a test sets it.
+    let chunkSize = Locked(ScanChunk.size)
+    /// Runs after each chunk is recorded, before the next (or before the scan ends).
+    let afterChunk = Locked<(@Sendable (Int) async throws -> Void)?>(nil)
+    /// Thrown after this many chunks have been recorded, if set.
+    let failAfterChunks = Locked<(count: Int, error: Error)?>(nil)
+    /// Full scans started.
+    let fullScans = Locked(0)
+
+    /// Awaited at the start of each full scan, before anything is handed over.
+    let beforeHanding = Locked<(@Sendable () async throws -> Void)?>(nil)
+
+    func scan(into sink: ScanSink) async throws {
+        fullScans.update { $0 += 1 }
         onScan.get()?()
         if let delay = scanDelay.get() { try await Task.sleep(for: delay) }
+        try await beforeHanding.get()?()
         if let error = scanError.get() { throw error }
-        return items.get()
+        try await hand(items.get(), to: sink)
+    }
+
+    /// Hands `all` over in chunks of `chunkSize`, in order.
+    func hand(_ all: [SourceItem], to sink: ScanSink) async throws {
+        let size = max(1, chunkSize.get())
+        var start = 0
+        var chunks = 0
+        while start < all.count {
+            try Task.checkCancellation()
+            try await sink.record(Array(all[start..<min(start + size, all.count)]))
+            start += size
+            chunks += 1
+            if let fail = failAfterChunks.get(), chunks >= fail.count { throw fail.error }
+            try await afterChunk.get()?(chunks)
+        }
     }
 
     func export(_ item: SourceItem, into sink: ByteSink) async throws {
@@ -78,6 +107,31 @@ final class FakeSource: Source, @unchecked Sendable {
     }
 }
 
+/// Holds whoever waits on it until it is opened; a waiter whose task is cancelled stops
+/// waiting with `CancellationError`, as a real scan does.
+final class Gate: @unchecked Sendable {
+    private let opened = Locked(false)
+    private let waiters = Locked(0)
+    /// How many are waiting now.
+    var waiting: Int { waiters.get() }
+    func open() { opened.set(true) }
+    func wait() async throws {
+        waiters.update { $0 += 1 }
+        defer { waiters.update { $0 -= 1 } }
+        while !opened.get() { try await Task.sleep(for: .milliseconds(2)) }
+    }
+}
+
+/// Waits (up to 5 s) until `condition` holds; false if it never did.
+@discardableResult
+func eventually(_ condition: () async -> Bool) async -> Bool {
+    for _ in 0..<2_500 {
+        if await condition() { return true }
+        try? await Task.sleep(for: .milliseconds(2))
+    }
+    return await condition()
+}
+
 final class FakeResolver: DestinationResolver, @unchecked Sendable {
     let result: Locked<Result<URL, DestinationProblem>>
     init(_ result: Result<URL, DestinationProblem>) { self.result = Locked(result) }
@@ -94,4 +148,38 @@ final class FakeDisk: DiskSpace, @unchecked Sendable {
     let free: Locked<Int64>
     init(_ free: Int64) { self.free = Locked(free) }
     func freeBytes() -> Int64 { free.get() }
+}
+
+/// A `FakeSource` that can also report its changes, as Photos does. `changes` is what the
+/// next scan of changes finds; `changesError` is thrown instead if set (an expired token).
+final class FakeTrackingSource: ChangeTracking, @unchecked Sendable {
+    let inner: FakeSource
+    /// The token `changeToken()` returns; each scan of changes is asked since the last one kept.
+    let token = Locked<Data?>(Data("t1".utf8))
+    let changes = Locked<(changed: [SourceItem], goneIDPrefixes: [String])>((changed: [], goneIDPrefixes: []))
+    let changesError = Locked<Error?>(nil)
+    /// The tokens scans of changes were asked since, in order.
+    let askedSince = Locked<[Data]>([])
+
+    init(scope: String = "photos", items: [SourceItem]) {
+        inner = FakeSource(scope: scope, items: items)
+    }
+
+    var kinds: Set<ItemKind> { inner.kinds }
+    var folderName: String? { inner.folderName }
+    var scope: String { inner.scope }
+    func scan(into sink: ScanSink) async throws { try await inner.scan(into: sink) }
+    func export(_ item: SourceItem, into sink: ByteSink) async throws { try await inner.export(item, into: sink) }
+    func release(_ item: SourceItem) async { await inner.release(item) }
+
+    func changeToken() async -> Data? { token.get() }
+
+    func scanChanges(since token: Data, into sink: ScanSink) async throws -> ScanSummary {
+        askedSince.update { $0.append(token) }
+        if let error = changesError.get() { throw error }
+        let found = changes.get()
+        try await inner.hand(found.changed, to: sink)
+        try await sink.gone(idPrefixes: found.goneIDPrefixes)
+        return ScanSummary()
+    }
 }

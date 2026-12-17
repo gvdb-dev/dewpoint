@@ -157,3 +157,32 @@ private struct FailingSink: ByteSink {
     let source = FolderSource(root: root, kind: .folderFile, folderName: "Scans")
     await #expect(throws: SourceError.accessDenied("Scans: Locked")) { _ = try await source.scan() }
 }
+
+/// Counts the chunks a scan hands over.
+private final class ChunkCounter: ScanSink, @unchecked Sendable {
+    let sizes = NSLock()
+    private var counts: [Int] = []
+    var chunkSizes: [Int] { sizes.withLock { counts } }
+    func record(_ items: [SourceItem]) async throws { sizes.withLock { counts.append(items.count) } }
+    func gone(idPrefixes prefixes: [String]) async throws {}
+}
+
+@Test func folderScanRecordsInChunks() async throws {
+    let root = try makeTree()
+    defer { try? FileManager.default.removeItem(at: root) }
+    for n in 0..<(2 * ScanChunk.size + 1) { try write("x", root, "f\(n).txt") }
+    let source = FolderSource(root: root, kind: .driveFile, folderName: nil)
+    let counter = ChunkCounter()
+    try await source.scan(into: counter)
+    #expect(counter.chunkSizes == [ScanChunk.size, ScanChunk.size, 1])
+}
+
+@Test func folderScanStopsWhenCancelled() async throws {
+    let root = try makeTree()
+    defer { try? FileManager.default.removeItem(at: root) }
+    for n in 0..<(2 * ScanChunk.size) { try write("x", root, "f\(n).txt") }
+    let source = FolderSource(root: root, kind: .driveFile, folderName: nil)
+    let task = Task { try await source.scan() }
+    task.cancel()
+    await #expect(throws: CancellationError.self) { _ = try await task.value }
+}

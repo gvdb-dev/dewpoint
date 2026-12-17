@@ -25,6 +25,8 @@ public actor Engine {
     static let checkChunk = 500
     /// The remaining count and estimate are refreshed at most this often during a run.
     static let progressInterval: TimeInterval = 1
+    /// A source that can report its changes is still scanned in full at least this often.
+    public static let fullScanInterval: TimeInterval = 7 * 86_400
 
     private let ledger: Ledger
     private let sources: [any Source]
@@ -49,6 +51,13 @@ public actor Engine {
     private var stopRequested = false
     private var running = false
     private var scanning = false
+    /// Sources (by index) whose scan is going. While any is, nothing is caught up, and the
+    /// copy loop waits for more items rather than ending when it runs out.
+    private var scanningSources: Set<Int> = []
+    /// Copy loops waiting for a scan to record more items or finish.
+    private var scanWaiters: [CheckedContinuation<Void, Never>] = []
+    /// The scans of the current `scanAndRun`, cancelled by `stop`.
+    private var scanTask: Task<Void, Never>?
     /// A full run asked for while another run was going; done when that one finishes.
     private var fullRequested = false
     private var recent: [(bytes: Int64, seconds: TimeInterval)] = []
@@ -151,38 +160,21 @@ public actor Engine {
 
     // MARK: Scanning
 
-    /// Scans each source and records it under its own scope, so one failed source does not
-    /// affect another. A scan that throws is never recorded: that would mark everything
-    /// removed; the source is shown as needing attention instead, until a scan works. Each
-    /// destination shows `.checking` meanwhile (a destination's own attention stays), never
-    /// an old "caught up": what the scan finds may be new. A call made while a scan is going
-    /// returns at once.
-    public func scanAll() async {
+    /// Scans every source, each on its own and all at once, and records what each finds
+    /// under its own scope as it goes, so one failed source does not affect another. Only a
+    /// scan that completed marks anything removed; a failed one leaves its source needing
+    /// attention until a scan works. Each destination shows `.checking` meanwhile (a
+    /// destination's own attention stays), never an old "caught up": what the scan finds may
+    /// be new. `full` scans every source in full, even one that can report its changes. A
+    /// call made while a scan is going returns at once.
+    public func scanAll(full: Bool = false) async {
         guard !scanning else { return }
         scanning = true
         defer { scanning = false }
-
-        for destination in destinations where !Self.isAttention(ownStatuses[destination.id]) {
-            publish(.checking, for: destination.id)
-        }
-        for (index, source) in sources.enumerated() {
-            do {
-                let items = try await source.scan()
-                try ledger.recordScan(items, scope: source.scope, at: now())
-                sourceProblems[index] = nil
-            } catch SourceError.accessDenied {
-                sourceProblems[index] = Self.accessMessage(for: source)
-            } catch SourceError.gone {
-                // The source's folder isn't there: say so, rather than quietly copying nothing new.
-                sourceProblems[index] = "\(StatusWords.scopeName(source.scope)) can't be found. Was it moved or renamed?"
-            } catch {
-                // What the ledger knows is kept, but nothing new can be known: shown until a
-                // scan works, so the run can't end looking caught up.
-                let reason = Self.shortReason(error)
-                sourceProblems[index] = "Couldn't check \(StatusWords.scopeName(source.scope)) for new files: \(reason)"
-                log?("Couldn't scan \(StatusWords.scopeName(source.scope)): \(reason)")
-            }
-        }
+        showChecking()
+        scanningSources = Set(sources.indices)
+        await scanSources(full: full)
+        scanningSources = []
         // Lay a new problem over each destination, or take a cleared one away.
         for destination in destinations {
             if let own = ownStatuses[destination.id], Self.isAttention(own) {
@@ -192,6 +184,154 @@ public actor Engine {
             }
             refreshReport(for: destination.id)
         }
+    }
+
+    /// Shows `.checking` for every destination that doesn't need attention: a run is about
+    /// to start, so an old "caught up" no longer holds.
+    public func showChecking() {
+        for destination in destinations where !Self.isAttention(ownStatuses[destination.id]) {
+            publish(.checking, for: destination.id)
+        }
+    }
+
+    /// One run: scans every source and, alongside, copies to each destination whatever is
+    /// known to be pending, newest first, one file at a time, taking each new item as soon
+    /// as a scan records it. A destination is caught up only once every scan has finished,
+    /// nothing is pending and the lists are written. `full` also scans every source in full
+    /// and re-checks every copy (see `runOnce`). `stop` ends the copying and cancels the
+    /// scans, which then remove nothing. A call made while a run is going returns at once.
+    public func scanAndRun(full: Bool) async {
+        guard !running, !scanning else {
+            if full { fullRequested = true }
+            return
+        }
+        scanning = true
+        defer { scanning = false }
+        showChecking()
+        scanningSources = Set(sources.indices)
+        let scans = Task { await self.scanSources(full: full) }
+        scanTask = scans
+        await withTaskCancellationHandler {
+            await runOnce(full: full)
+            if stopRequested || Task.isCancelled { scans.cancel() }
+            await scans.value
+        } onCancel: {
+            scans.cancel()
+            Task { await self.wakeCopying() }
+        }
+        scanTask = nil
+        scanningSources = []
+        // Lay each scan's outcome (a new or cleared source problem) over what each
+        // destination's run ended with.
+        for destination in destinations {
+            publish(ownStatuses[destination.id] ?? .checking, for: destination.id)
+            refreshReport(for: destination.id)
+        }
+    }
+
+    private func scanSources(full: Bool) async {
+        await withTaskGroup(of: Void.self) { group in
+            for index in sources.indices {
+                group.addTask { await self.scanSource(index, full: full) }
+            }
+        }
+    }
+
+    /// Scans one source: only its changes if it can report them and a full scan isn't due,
+    /// otherwise in full. Logs the kind of scan, the items it recorded and how long it took.
+    private func scanSource(_ index: Int, full: Bool) async {
+        defer {
+            scanningSources.remove(index)
+            wakeCopying()
+        }
+        let source = sources[index]
+        let name = StatusWords.scopeName(source.scope)
+        let started = now()
+        let tracking = source as? any ChangeTracking
+        var recorder = makeRecorder(for: source)
+        var kind = "full scan"
+        do {
+            var completeKinds: Set<ItemKind>? = nil
+            var token: Data?
+            if let tracking, !full, let since = changesBase(for: source.scope, at: started) {
+                token = await tracking.changeToken()
+                kind = "scan of changes"
+                log?("\(name): scan of changes started")
+                do {
+                    completeKinds = try await tracking.scanChanges(since: since, into: recorder).completeKinds
+                } catch let unavailable as ChangesUnavailable {
+                    log?("\(name): changes since the last scan aren't available (\(unavailable.reason)), scanning in full")
+                    // Anything it recorded stays (it is only ever added); only the full scan's
+                    // ids decide what is gone.
+                    recorder = makeRecorder(for: source)
+                    kind = "full scan"
+                }
+            }
+            if completeKinds == nil {
+                token = await tracking?.changeToken()
+                log?("\(name): full scan started")
+                try await source.scan(into: recorder)
+            }
+            // A scan that was stopped may have missed items, so it removes nothing.
+            try Task.checkCancellation()
+            try recorder.finish(kinds: completeKinds, at: now())
+            if tracking != nil {
+                try ledger.recordScanState(scope: source.scope, changeToken: token,
+                                           fullScanStarted: completeKinds == nil ? started : nil)
+            }
+            sourceProblems[index] = nil
+            log?("\(name): \(kind), \(Self.itemCount(recorder.count)) in \(StatusWords.duration(now().timeIntervalSince(started)))")
+        } catch SourceError.accessDenied {
+            sourceProblems[index] = Self.accessMessage(for: source)
+        } catch SourceError.gone {
+            // The source's folder isn't there: say so, rather than quietly copying nothing new.
+            sourceProblems[index] = "\(StatusWords.scopeName(source.scope)) can't be found. Was it moved or renamed?"
+        } catch is CancellationError {
+            // Stopped: what the ledger knew is kept, and so is any problem the source had.
+            log?("\(name): \(kind) stopped after \(Self.itemCount(recorder.count)); nothing marked removed")
+        } catch {
+            // What the ledger knows is kept, but nothing new can be known: shown until a
+            // scan works, so the run can't end looking caught up.
+            let reason = Self.shortReason(error)
+            sourceProblems[index] = "Couldn't check \(StatusWords.scopeName(source.scope)) for new files: \(reason)"
+            log?("Couldn't scan \(StatusWords.scopeName(source.scope)): \(reason)")
+        }
+        refreshReports()
+    }
+
+    /// "1 item", "107,312 items".
+    private static func itemCount(_ count: Int) -> String {
+        count == 1 ? "1 item" : "\(ScopeCount.grouped(count)) items"
+    }
+
+    /// The change token to scan changes since, or nil if a full scan is due: there is no
+    /// token or full scan on record (or it can't be read), or the last full scan is
+    /// `fullScanInterval` old (or in the future, after a clock change).
+    private func changesBase(for scope: String, at date: Date) -> Data? {
+        guard let state = try? ledger.scanState(scope: scope) else { return nil }
+        guard let token = state.changeToken, let last = state.lastFullScan else { return nil }
+        let age = date.timeIntervalSince(last)
+        guard age >= 0, age < Self.fullScanInterval else { return nil }
+        return token
+    }
+
+    private func makeRecorder(for source: any Source) -> ScanRecorder {
+        ScanRecorder(ledger: ledger, scope: source.scope, now: now) { [weak self] in
+            await self?.wakeCopying()
+        }
+    }
+
+    /// Wakes every copy loop waiting for a scan.
+    private func wakeCopying() {
+        let waiting = scanWaiters
+        scanWaiters = []
+        for waiter in waiting { waiter.resume() }
+    }
+
+    /// Waits until a scan records more items or finishes, or the run is stopped.
+    private func waitForScans() async {
+        guard !scanningSources.isEmpty, !stopRequested, !Task.isCancelled else { return }
+        await withCheckedContinuation { scanWaiters.append($0) }
     }
 
     private static func isAttention(_ status: ArchiveStatus?) -> Bool {
@@ -418,6 +558,8 @@ public actor Engine {
     /// Lets the current file finish, then stops the run.
     public func stop() {
         stopRequested = true
+        scanTask?.cancel()
+        wakeCopying()
     }
 
     /// Every status goes through here, so a source that needs attention stays visible.
@@ -484,12 +626,24 @@ public actor Engine {
         while !stopRequested {
             let batch: [SourceItem]
             do {
-                batch = try ledger.pending(for: destination.id, limit: Self.batchSize + skipped.count)
+                // A source whose scan failed (it can't be read or found) waits: its own
+                // attention text says why, and its items aren't tried one by one or listed
+                // as problems.
+                let blocked = Set(sourceProblems.keys.map { sources[$0].scope })
+                batch = try ledger.pending(for: destination.id, limit: Self.batchSize + skipped.count,
+                                           excluding: blocked)
                     .filter { !skipped.contains(ItemKey($0)) }
             } catch {
                 break
             }
-            if batch.isEmpty { break }
+            if batch.isEmpty {
+                // Nothing to copy yet, but a scan may still find more.
+                guard !scanningSources.isEmpty, !Task.isCancelled else { break }
+                publish(.checking, for: destination.id)
+                progress[destination.id] = nil
+                await waitForScans()
+                continue
+            }
 
             for item in batch {
                 if stopRequested { break }
@@ -532,7 +686,7 @@ public actor Engine {
             }
         }
 
-        if let stats = try? ledger.stats(for: destination.id), stats.pending == 0 {
+        if scanningSources.isEmpty, let stats = try? ledger.stats(for: destination.id), stats.pending == 0 {
             return .caughtUp(lastCopy: (try? ledger.lastCopy(for: destination.id)) ?? nil)
         }
         return copyingStatus(for: destination.id)
@@ -547,8 +701,7 @@ public actor Engine {
             log?("Not copied to \(name(of: destination)): \(item.name): Its source is no longer set up.")
             return .skipped("Its source is no longer set up.")
         }
-        // A source whose scan failed (it can't be read or found) waits: its own attention
-        // text says why, and its items aren't tried one by one or listed as problems.
+        // A source whose scan failed (it can't be read or found) waits (see `run`).
         if sourceProblems[index] != nil { return .skipped(nil) }
         let source = sources[index]
         let relativePath: String
@@ -732,13 +885,14 @@ public actor Engine {
     }
 
     private func copyingStatus(for destination: DestinationID) -> ArchiveStatus {
-        guard let stats = try? ledger.stats(for: destination) else { return .copying(remaining: 0, eta: nil) }
+        let soFar = !scanningSources.isEmpty
+        guard let stats = try? ledger.stats(for: destination) else { return .copying(remaining: 0, eta: nil, soFar: soFar) }
         let bytes = recent.reduce(Int64(0)) { $0 + $1.bytes }
         let seconds = recent.reduce(0) { $0 + $1.seconds }
         let eta: TimeInterval? = seconds > 0 && bytes > 0
             ? Double(stats.pendingBytes) / (Double(bytes) / seconds)
             : nil
-        return .copying(remaining: stats.pending, eta: eta)
+        return .copying(remaining: stats.pending, eta: eta, soFar: soFar)
     }
 
     private func recordRate(bytes: Int64, seconds: TimeInterval) {

@@ -453,6 +453,71 @@ import Testing
         #expect(try userVersion(of: url) == Ledger.schemaVersion)
     }
 
+    @Test func upgradesAVersionTwoLedger() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("ledger.sqlite")
+        do {
+            let ledger = try Ledger(url: url)
+            try ledger.recordScan([item("a")], scope: "photos", at: t0)
+        }
+        // As the last release left it: version 2, no state table.
+        var db: OpaquePointer?
+        #expect(sqlite3_open(url.path, &db) == SQLITE_OK)
+        #expect(sqlite3_exec(db, "DROP TABLE state; PRAGMA user_version = 2;", nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(db)
+        #expect(try userVersion(of: url) == 2)
+
+        let ledger = try Ledger(url: url)
+        #expect(try userVersion(of: url) == Ledger.schemaVersion)
+        #expect(Ledger.schemaVersion == 3)
+        #expect(try ledger.pending(for: "A", limit: 10).map(\.id) == ["a"])
+        #expect(try ledger.scanState(scope: "photos").changeToken == nil)
+        try ledger.recordScanState(scope: "photos", changeToken: Data([0, 1, 2]), fullScanStarted: t0)
+        #expect(try ledger.scanState(scope: "photos").changeToken == Data([0, 1, 2]))
+        #expect(try ledger.scanState(scope: "photos").lastFullScan == t0)
+    }
+
+    @Test func chunksOnlyAddAndFinishRemovesWhatWasNotSeen() throws {
+        let ledger = try memory()
+        try ledger.recordScan([item("a"), item("b"), item("c"), item("d", kind: .driveFile)], scope: "photos", at: t0)
+        // A new scan records "a" and a new "e" only: nothing is removed yet.
+        try ledger.recordChunk([item("a"), item("e")], scope: "photos", at: t0.addingTimeInterval(1))
+        #expect(try ledger.stats(for: "A").removedAtSource == 0)
+        #expect(try ledger.pending(for: "A", limit: 10).count == 5)
+        try ledger.finishScan(scope: "photos", seen: ["a", "e"], kinds: nil, at: t0.addingTimeInterval(2))
+        #expect(Set(try ledger.pending(for: "A", limit: 10).map(\.id)) == ["a", "e"])
+        #expect(try ledger.stats(for: "A").removedAtSource == 3)
+    }
+
+    @Test func finishScanTouchesOnlyItsScopeKindsAndPrefixes() throws {
+        let ledger = try memory()
+        try ledger.recordScan([item("x#1"), item("x#5"), item("y#1"), item("s#1", kind: .sharedPhoto)],
+                              scope: "photos", at: t0)
+        try ledger.recordScan([item("d", kind: .driveFile)], scope: "drive", at: t0)
+        // Changes only: "x" was read again and now has only x#1; Shared Albums were read in full and are empty.
+        try ledger.recordChunk([item("x#1", fingerprint: "f2")], scope: "photos", at: t0)
+        try ledger.finishScan(scope: "photos", seen: ["x#1"], kinds: [.sharedPhoto], idPrefixes: ["x#"], at: t0)
+        #expect(Set(try ledger.pending(for: "A", limit: 10).map(\.id)) == ["x#1", "y#1", "d"])
+        // No kinds and no prefixes: nothing at all.
+        try ledger.finishScan(scope: "photos", seen: [], kinds: [], at: t0)
+        #expect(try ledger.stats(for: "A").removedAtSource == 2)
+        // A prefix is a prefix, not a pattern.
+        try ledger.recordChunk([item("x%1")], scope: "photos", at: t0)
+        try ledger.finishScan(scope: "photos", seen: [], kinds: [], idPrefixes: ["x%", "y_"], at: t0)
+        #expect(Set(try ledger.pending(for: "A", limit: 10).map(\.id)) == ["x#1", "y#1", "d"])
+    }
+
+    @Test func pendingCanLeaveOutScopes() throws {
+        let ledger = try memory()
+        try ledger.recordScan([item("p")], scope: "photos", at: t0)
+        try ledger.recordScan([item("d", kind: .driveFile)], scope: "drive", at: t0)
+        try ledger.recordScan([item("f", kind: .folderFile)], scope: "folder:F", at: t0)
+        #expect(try ledger.pending(for: "A", limit: 10, excluding: ["photos", "folder:F"]).map(\.id) == ["d"])
+        #expect(try ledger.pending(for: "A", limit: 10, excluding: []).count == 3)
+    }
+
     private func userVersion(of url: URL) throws -> Int {
         var db: OpaquePointer?
         guard sqlite3_open(url.path, &db) == SQLITE_OK else { throw POSIXError(.EIO) }

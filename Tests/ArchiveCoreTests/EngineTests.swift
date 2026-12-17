@@ -40,7 +40,7 @@ private final class FakeAlbumSource: Source, AlbumListing, @unchecked Sendable {
     var kinds: Set<ItemKind> { inner.kinds }
     var folderName: String? { inner.folderName }
     var scope: String { inner.scope }
-    func scan() async throws -> [SourceItem] { try await inner.scan() }
+    func scan(into sink: ScanSink) async throws { try await inner.scan(into: sink) }
     func export(_ item: SourceItem, into sink: ByteSink) async throws { try await inner.export(item, into: sink) }
     func release(_ item: SourceItem) async { await inner.release(item) }
     func albumLists() async -> [String: [String]] { lists.get() }
@@ -188,7 +188,7 @@ private struct Rig {
                 == ["Changed at the source while it was being copied."])
         #expect(!rig.exists(path(threeItems()[0])))
         #expect(rig.source.released.get().contains("b"))
-        guard case .copying(remaining: 1, _) = await rig.status() else {
+        guard case .copying(remaining: 1, _, _) = await rig.status() else {
             Issue.record("expected copying with 1 remaining, got \(String(describing: await rig.status()))")
             return
         }
@@ -481,7 +481,7 @@ private struct Rig {
         #expect(rig.source.exported.get() == ["a", "b", "c"])
         #expect(try rig.ledger.pending(for: rig.destination.id, limit: 10).map(\.id) == ["b"])
         #expect(rig.source.released.get().contains("b"))
-        guard case .copying(remaining: 1, _) = await rig.status() else {
+        guard case .copying(remaining: 1, _, _) = await rig.status() else {
             Issue.record("expected copying with 1 remaining, got \(String(describing: await rig.status()))")
             return
         }
@@ -1402,8 +1402,10 @@ private struct Rig {
         await rig.engine.scanAll()
         await rig.engine.runOnce(full: false)
         await rig.engine.runOnce(full: false)
-        // Logged once, when it changes.
-        #expect(rig.logged.get() == ["Synology: Checking for new files\u{2026}", "Synology: Waiting for Synology, not seen yet"])
+        // Logged once, when it changes (the scan logs its own start and end).
+        #expect(rig.logged.get() == ["Synology: Checking for new files\u{2026}",
+                                     "Photos: full scan started", "Photos: full scan, 3 items in 0 s",
+                                     "Synology: Waiting for Synology, not seen yet"])
     }
 
     @Test func unreadableSourceIsLoggedOnceNotPerItem() async throws {
@@ -1432,5 +1434,273 @@ private struct ByIDResolver: DestinationResolver {
     let roots: [DestinationID: URL]
     func resolve(_ d: Destination) async -> Result<URL, DestinationProblem> {
         roots[d.id].map { .success($0) } ?? .failure(.away)
+    }
+}
+
+/// Scans that run alongside copying (`Engine.scanAndRun`), record in chunks, and for a
+/// source that can report its changes, scan only those between full scans.
+@Suite struct ScanningTests {
+    private func isCaughtUp(_ status: ArchiveStatus?) -> Bool {
+        if case .caughtUp = status { return true }
+        return false
+    }
+
+    @Test func copyingStartsBeforeAllScansFinish() async throws {
+        let drive = FakeSource(kinds: [.driveFile], scope: "drive",
+                               items: [item("d", daysOld: 0, kind: .driveFile, scope: "drive")])
+        let gate = Gate()
+        drive.beforeHanding.set { try await gate.wait() }
+        let rig = try Rig(items: threeItems(), sources: [drive])
+        defer { rig.cleanUp() }
+        let engine = rig.engine
+        let run = Task { await engine.scanAndRun(full: false) }
+
+        // Photos' items are copied, newest first, while iCloud Drive is still being scanned.
+        #expect(await eventually { rig.source.exported.get().count == 3 })
+        #expect(rig.source.exported.get() == ["a", "b", "c"])
+        #expect(gate.waiting == 1)
+        #expect(drive.exported.get().isEmpty)
+        // Nothing known is left, but a scan is still going.
+        #expect(await eventually { await rig.status() == .checking })
+
+        gate.open()
+        await run.value
+        #expect(drive.exported.get() == ["d"])
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
+    }
+
+    @Test func notCaughtUpWhileAScanIsRunning() async throws {
+        let drive = FakeSource(kinds: [.driveFile], scope: "drive")
+        let rig = try Rig(items: threeItems(), sources: [drive])
+        defer { rig.cleanUp() }
+        let engine = rig.engine
+        await engine.scanAndRun(full: false)
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
+
+        // Next run: everything known is copied, but iCloud Drive's scan is held.
+        let gate = Gate()
+        drive.beforeHanding.set { try await gate.wait() }
+        let scanEnded = Locked(false)
+        let caughtUpBeforeScanEnded = Locked(false)
+        let published = Locked<[ArchiveStatus]>([])
+        await engine.setOnPublish { _, status in
+            published.update { $0.append(status) }
+            if case .caughtUp = status, !scanEnded.get() { caughtUpBeforeScanEnded.set(true) }
+        }
+        let run = Task { await engine.scanAndRun(full: false) }
+        #expect(await eventually { gate.waiting == 1 })
+        #expect(await eventually { await rig.status() == .checking })
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(await rig.status() == .checking)
+
+        scanEnded.set(true)
+        gate.open()
+        await run.value
+        #expect(!caughtUpBeforeScanEnded.get())
+        #expect(published.get().first == .checking)
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
+    }
+
+    @Test func cancelledScanRemovesNothing() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        let engine = rig.engine
+        await engine.scanAndRun(full: false)
+        #expect(try rig.ledger.stats(for: rig.destination.id).copied == 3)
+
+        // Only "a" is handed over before the run is stopped: b and c were not seen, but the
+        // scan didn't finish, so they are not taken as gone.
+        rig.source.items.set([item("a", daysOld: 1), item("b", daysOld: 2), item("c", daysOld: 3)])
+        rig.source.chunkSize.set(1)
+        let gate = Gate()
+        rig.source.afterChunk.set { _ in try await gate.wait() }
+        let run = Task { await engine.scanAndRun(full: false) }
+        #expect(await eventually { gate.waiting == 1 })
+        await engine.stop()
+        await run.value
+        #expect(gate.waiting == 0)
+        #expect(try rig.ledger.stats(for: rig.destination.id).removedAtSource == 0)
+        #expect(rig.logged.get().contains("Photos: full scan stopped after 1 item; nothing marked removed"))
+        #expect(!isCaughtUp(await rig.status()))
+
+        // The same for a scan that fails part way: what it recorded is kept, nothing removed.
+        rig.source.afterChunk.set(nil)
+        rig.source.items.set([item("e", daysOld: 0)])
+        rig.source.failAfterChunks.set((count: 1, error: POSIXError(.EIO)))
+        await engine.scanAndRun(full: false)
+        #expect(try rig.ledger.stats(for: rig.destination.id).removedAtSource == 0)
+        #expect(try rig.ledger.scopeCounts(for: rig.destination.id).map(\.total) == [4])
+        let text = "Couldn't check Photos for new files: \(POSIXError(.EIO).localizedDescription)"
+        #expect(await rig.status() == .needsAttention(text))
+
+        // A scan that completes does mark what it didn't see as gone.
+        rig.source.failAfterChunks.set(nil)
+        rig.source.items.set([item("a", daysOld: 1)])
+        await engine.scanAndRun(full: false)
+        #expect(try rig.ledger.stats(for: rig.destination.id).removedAtSource == 3)
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
+    }
+
+    @Test func chunkedRecordingKeepsNewestFirst() async throws {
+        // Handed over newest first, two at a time, as Photos does.
+        let items = (0..<7).map { item("p\($0)", daysOld: $0) }
+        let rig = try Rig(items: items)
+        defer { rig.cleanUp() }
+        rig.source.chunkSize.set(2)
+        let chunks = Locked(0)
+        rig.source.afterChunk.set { n in chunks.set(n) }
+        await rig.engine.scanAndRun(full: false)
+        #expect(chunks.get() == 4)
+        #expect(rig.source.exported.get() == items.map(\.id))
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
+
+        // Chunks that come in any order still leave the ledger newest first, nothing removed.
+        let other = try Rig(items: [items[3], items[6], items[0], items[5], items[1], items[4], items[2]])
+        defer { other.cleanUp() }
+        other.source.chunkSize.set(3)
+        await other.engine.scanAll()
+        #expect(try other.ledger.pending(for: other.destination.id, limit: 10).map(\.id) == items.map(\.id))
+        #expect(try other.ledger.stats(for: other.destination.id).removedAtSource == 0)
+    }
+
+    /// A rig whose only source can report its changes.
+    private func trackingRig(_ items: [SourceItem]) throws -> (Rig, FakeTrackingSource) {
+        let photos = FakeTrackingSource(scope: "library", items: items)
+        let rig = try Rig(items: [], sources: [photos])
+        return (rig, photos)
+    }
+
+    @Test func changesOnlyScanUpsertsAndRemoves() async throws {
+        let (rig, photos) = try trackingRig(threeItems())
+        defer { rig.cleanUp() }
+        await rig.engine.scanAndRun(full: false)
+        #expect(photos.inner.fullScans.get() == 1)
+        #expect(try rig.ledger.scanState(scope: "library").changeToken == Data("t1".utf8))
+        #expect(try rig.ledger.scanState(scope: "library").lastFullScan == t0)
+
+        // A day later: "d" is new, "b" was edited, "c" was deleted. A full scan would now
+        // find nothing at all, so anything it did would show.
+        rig.clock.set(t0.addingTimeInterval(86_400))
+        photos.inner.items.set([])
+        photos.token.set(Data("t2".utf8))
+        var edited = item("b", daysOld: 2)
+        edited.fingerprint = "f-b2"
+        photos.changes.set((changed: [item("d", daysOld: 0), edited], goneIDPrefixes: ["c"]))
+        await rig.engine.scanAndRun(full: false)
+
+        #expect(photos.inner.fullScans.get() == 1)
+        #expect(photos.askedSince.get() == [Data("t1".utf8)])
+        #expect(photos.inner.exported.get() == ["a", "b", "c", "d", "b"])
+        let stats = try rig.ledger.stats(for: rig.destination.id)
+        #expect(stats.removedAtSource == 1)
+        #expect(stats.pending == 0)
+        #expect(try rig.ledger.scopeCounts(for: rig.destination.id) == [ScopeCount(scope: "library", total: 3, verified: 3)])
+        // The token taken before this scan is kept; the full scan's date is not moved.
+        #expect(try rig.ledger.scanState(scope: "library").changeToken == Data("t2".utf8))
+        #expect(try rig.ledger.scanState(scope: "library").lastFullScan == t0)
+        #expect(rig.logged.get().contains("library: scan of changes, 2 items in 0 s"))
+        #expect(await rig.status() == .caughtUp(lastCopy: t0.addingTimeInterval(86_400)))
+
+        // A scan of changes that fails removes nothing, and the token stays where it was.
+        photos.changes.set((changed: [], goneIDPrefixes: ["a"]))
+        photos.changesError.set(POSIXError(.EIO))
+        await rig.engine.scanAndRun(full: false)
+        #expect(try rig.ledger.stats(for: rig.destination.id).removedAtSource == 1)
+        #expect(try rig.ledger.scanState(scope: "library").changeToken == Data("t2".utf8))
+    }
+
+    @Test func expiredTokenFallsBackToFullScan() async throws {
+        let (rig, photos) = try trackingRig(threeItems())
+        defer { rig.cleanUp() }
+        await rig.engine.scanAndRun(full: false)
+
+        photos.changesError.set(ChangesUnavailable("expired"))
+        photos.inner.items.set([item("a", daysOld: 1), item("b", daysOld: 2), item("e", daysOld: 0)])
+        photos.token.set(Data("t2".utf8))
+        rig.clock.set(t0.addingTimeInterval(3_600))
+        await rig.engine.scanAndRun(full: false)
+
+        #expect(photos.askedSince.get() == [Data("t1".utf8)])
+        #expect(photos.inner.fullScans.get() == 2)
+        #expect(try rig.ledger.stats(for: rig.destination.id).removedAtSource == 1)
+        #expect(photos.inner.exported.get().last == "e")
+        #expect(rig.logged.get().contains(
+            "library: changes since the last scan aren't available (expired), scanning in full"))
+        #expect(try rig.ledger.scanState(scope: "library").changeToken == Data("t2".utf8))
+        #expect(try rig.ledger.scanState(scope: "library").lastFullScan == t0.addingTimeInterval(3_600))
+        #expect(await rig.status() == .caughtUp(lastCopy: t0.addingTimeInterval(3_600)))
+
+        // A token that couldn't be had before a scan is not kept, so the scan after it is a full one.
+        photos.changesError.set(nil)
+        photos.token.set(nil)
+        await rig.engine.scanAndRun(full: false)
+        #expect(photos.askedSince.get() == [Data("t1".utf8), Data("t2".utf8)])
+        #expect(try rig.ledger.scanState(scope: "library").changeToken == nil)
+        await rig.engine.scanAndRun(full: false)
+        #expect(photos.inner.fullScans.get() == 3)
+        #expect(photos.askedSince.get().count == 2)
+    }
+
+    @Test func fullScanAtLeastWeekly() async throws {
+        let (rig, photos) = try trackingRig(threeItems())
+        defer { rig.cleanUp() }
+        await rig.engine.scanAndRun(full: false)
+        #expect(photos.inner.fullScans.get() == 1)
+
+        // Within the week: changes only.
+        rig.clock.set(t0.addingTimeInterval(7 * 86_400 - 60))
+        await rig.engine.scanAndRun(full: false)
+        #expect(photos.inner.fullScans.get() == 1)
+        #expect(photos.askedSince.get().count == 1)
+
+        // A week after the last full scan: in full, whatever the token.
+        rig.clock.set(t0.addingTimeInterval(7 * 86_400))
+        await rig.engine.scanAndRun(full: false)
+        #expect(photos.inner.fullScans.get() == 2)
+        #expect(photos.askedSince.get().count == 1)
+        #expect(try rig.ledger.scanState(scope: "library").lastFullScan == t0.addingTimeInterval(7 * 86_400))
+
+        // "Check everything" scans in full.
+        await rig.engine.scanAndRun(full: true)
+        #expect(photos.inner.fullScans.get() == 3)
+
+        // A clock set back before the last full scan can't be trusted: in full.
+        rig.clock.set(t0)
+        await rig.engine.scanAndRun(full: false)
+        #expect(photos.inner.fullScans.get() == 4)
+        #expect(photos.askedSince.get().count == 1)
+
+        // Turning the source off forgets its token, so it starts again with a full scan.
+        try rig.ledger.recordScan([], scope: "library", at: t0)
+        #expect(try rig.ledger.scanState(scope: "library").changeToken == nil)
+        await rig.engine.scanAndRun(full: false)
+        #expect(photos.inner.fullScans.get() == 5)
+        #expect(photos.askedSince.get().count == 1)
+    }
+
+    @Test func copyingSaysSoFarWhileAScanIsRunning() async throws {
+        let drive = FakeSource(kinds: [.driveFile], scope: "drive")
+        let gate = Gate()
+        drive.beforeHanding.set { try await gate.wait() }
+        let rig = try Rig(items: threeItems(), sources: [drive])
+        defer { rig.cleanUp() }
+        let copying = Locked<[ArchiveStatus]>([])
+        await rig.engine.setOnPublish { _, status in
+            if case .copying = status { copying.update { $0.append(status) } }
+        }
+        let engine = rig.engine
+        let run = Task { await engine.scanAndRun(full: false) }
+        #expect(await eventually { rig.source.exported.get().count == 3 })
+        gate.open()
+        await run.value
+        #expect(copying.get().first == .copying(remaining: 3, eta: nil, soFar: true))
+        #expect(copying.get().allSatisfy { if case .copying(_, _, true) = $0 { return true } else { return false } })
+
+        // Without a scan going (copying only), no "so far".
+        copying.set([])
+        rig.source.items.update { $0.append(item("e", daysOld: 0)) }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(copying.get() == [.copying(remaining: 1, eta: nil)])
     }
 }

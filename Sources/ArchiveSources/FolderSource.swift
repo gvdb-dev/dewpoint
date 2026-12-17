@@ -28,7 +28,7 @@ public final class FolderSource: Source, @unchecked Sendable {
         self.scope = kind == .driveFile ? "drive" : "folder:\(folderName ?? "")"
     }
 
-    public func scan() async throws -> [SourceItem] {
+    public func scan(into sink: ScanSink) async throws {
         let base = root.resolvingSymlinksInPath().standardizedFileURL
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: base.path, isDirectory: &isDirectory), isDirectory.boolValue else {
@@ -38,21 +38,15 @@ public final class FolderSource: Source, @unchecked Sendable {
               (try? FileManager.default.contentsOfDirectory(atPath: base.path)) != nil else {
             throw SourceError.accessDenied(root.path)
         }
-        let cancelled = CancelFlag()
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[SourceItem], Error>) in
-                DispatchQueue.global(qos: .utility).async {
-                    do { continuation.resume(returning: try self.walk(base, cancelled: cancelled)) }
-                    catch { continuation.resume(throwing: error) }
-                }
-            }
-        } onCancel: {
-            cancelled.set()
+        try await runWalk(into: sink) { cancelled, emit in
+            try self.walk(base, cancelled: cancelled, emit: emit)
         }
     }
 
-    /// A partial list would look like deletions to the ledger, so any failure fails the scan.
-    private func walk(_ base: URL, cancelled: CancelFlag) throws -> [SourceItem] {
+    /// Emits the files in chunks as it finds them. A scan that ends early would look like
+    /// deletions, so any failure to read part of the folder fails the whole scan, after the
+    /// walk (what was emitted is only ever added to the ledger, never taken from it).
+    private func walk(_ base: URL, cancelled: CancelFlag, emit: @escaping @Sendable (ScanEvent) -> Void) throws {
         // The enumerator reports fully resolved paths (/private/var, not /var), so compare against those.
         let real = realpath(base.path, nil).map { ptr -> String in
             defer { free(ptr) }
@@ -73,7 +67,7 @@ public final class FolderSource: Source, @unchecked Sendable {
             throw SourceError.accessDenied(root.path)
         }
 
-        var items: [SourceItem] = []
+        var chunk = ChunkBuffer(emit)
         while let url = walker.nextObject() as? URL {
             if cancelled.isSet { throw CancellationError() }
             let name = url.lastPathComponent
@@ -95,13 +89,13 @@ public final class FolderSource: Source, @unchecked Sendable {
             let folder = relative.split(separator: "/").dropLast().joined(separator: "/")
             let size = Int64(values.fileSize ?? values.totalFileSize ?? 0)
             let modified = values.contentModificationDate ?? Date(timeIntervalSince1970: 0)
-            items.append(SourceItem(
+            chunk.append(SourceItem(
                 id: "\(scope)/\(relative)", kind: kind, scope: scope, name: name,
                 group: folder.isEmpty ? nil : folder, date: modified, size: size,
                 fingerprint: "\(size)-\(modified.timeIntervalSince1970)"))
         }
+        chunk.flush()
         if let path = firstFailure.path { throw SourceError.accessDenied("\(label): \(path)") }
-        return items
     }
 
     /// Bytes read from the file per write to the sink.

@@ -28,10 +28,10 @@ public final class BookmarkedFolderSource: Source, @unchecked Sendable {
 
     private var label: String { folderName ?? "iCloud Drive" }
 
-    public func scan() async throws -> [SourceItem] {
+    public func scan(into sink: ScanSink) async throws {
         let folder = try current()
         do {
-            return try await folder.scan()
+            try await folder.scan(into: sink)
         } catch SourceError.gone(let path) {
             // Resolve again next time: a bookmark follows a folder that was moved.
             lock.withLock { if self.folder === folder { self.folder = nil } }

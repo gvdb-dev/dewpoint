@@ -25,9 +25,9 @@ public enum StatusWords {
             return caughtUp
         case .checking:
             return checking
-        case let .copying(remaining, eta):
+        case let .copying(remaining, eta, soFar):
             guard remaining > 0 else { return "Copying" }
-            let left = "Copying, \(ScopeCount.grouped(remaining)) left"
+            let left = "Copying, \(ScopeCount.grouped(remaining)) left" + (soFar ? " so far" : "")
             return eta.map { "\(left), \(timeLeft($0))" } ?? left
         case let .waiting(seen):
             let latest = [seen, lastSeen].compactMap { $0 }.max()
@@ -48,6 +48,14 @@ public enum StatusWords {
         let hours = Int(seconds / 3600)
         if hours < 48 { return hours == 1 ? "about 1 hour" : "about \(hours) hours" }
         return "about \(Int(seconds / 86_400)) days"
+    }
+
+    /// How long something took, for the log: "40 s", "6 min 40 s", "2 h 5 min".
+    public static func duration(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        if total < 60 { return "\(total) s" }
+        if total < 3600 { return "\(total / 60) min \(total % 60) s" }
+        return "\(total / 3600) h \(total % 3600 / 60) min"
     }
 
     /// "just now", "5 min ago", "2 hours ago", "3 days ago".

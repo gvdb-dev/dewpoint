@@ -29,7 +29,7 @@ private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 /// are marked, never forgotten. All access goes through one serial queue.
 public final class Ledger: @unchecked Sendable {
     /// The schema this code writes, kept in `PRAGMA user_version`.
-    static let schemaVersion = 2
+    static let schemaVersion = 3
     /// What takes a ledger from version n to n + 1, at index n. Only ever append.
     private static let migrations: [String] = [
         // 1: the last failure per item and destination. A row with an empty sha256 is a
@@ -44,6 +44,11 @@ public final class Ledger: @unchecked Sendable {
         CREATE TABLE app_files(
             destination TEXT NOT NULL, path TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL,
             PRIMARY KEY(destination, path));
+        """,
+        // 3: small values kept between runs, such as each source's change token and when
+        // it was last scanned in full.
+        """
+        CREATE TABLE state(key TEXT NOT NULL PRIMARY KEY, value);
         """,
     ]
 
@@ -114,7 +119,7 @@ public final class Ledger: @unchecked Sendable {
 
     // MARK: Scanning
 
-    /// Upserts the items from one source's scan, stored under `scope` (the source's scope).
+    /// Upserts the items from one source's whole scan, stored under `scope` (the source's scope).
     /// Items of that scope that are not in the scan are marked removed at the source; an item
     /// that reappears stops being removed. Other sources' items are untouched.
     /// Items are keyed by id and kind, so ids must be unique across sources of the same kind.
@@ -122,25 +127,14 @@ public final class Ledger: @unchecked Sendable {
         try queue.sync {
             try exec("BEGIN IMMEDIATE")
             do {
-                let upsert = try prepare("""
-                    INSERT INTO items(id, kind, scope, name, grp, date, size, fingerprint, last_seen, removed_at)
-                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
-                    ON CONFLICT(id, kind) DO UPDATE SET scope = excluded.scope, name = excluded.name, grp = excluded.grp,
-                        date = excluded.date, size = excluded.size, fingerprint = excluded.fingerprint,
-                        last_seen = excluded.last_seen, removed_at = NULL
-                    """, [])
-                defer { sqlite3_finalize(upsert) }
-                for item in items {
-                    try bind(upsert, [.text(item.id), .text(item.kind.rawValue), .text(scope), .text(item.name),
-                                      item.group.map(Bind.text) ?? .null, .real(item.date.timeIntervalSince1970),
-                                      .int(item.size), .text(item.fingerprint), .real(date.timeIntervalSince1970)])
-                    guard sqlite3_step(upsert) == SQLITE_DONE else { throw failure() }
-                    sqlite3_reset(upsert)
-                }
+                try upsert(items, scope: scope, at: date)
                 try run("""
                     UPDATE items SET removed_at = ?
                     WHERE scope = ? AND last_seen < ? AND removed_at IS NULL
                     """, [.real(date.timeIntervalSince1970), .text(scope), .real(date.timeIntervalSince1970)])
+                // What is known now didn't come from the change feed, so the next scan of
+                // this scope must be a full one.
+                try forgetScanState(scope: scope)
                 try exec("COMMIT")
             } catch {
                 try? exec("ROLLBACK")
@@ -149,20 +143,148 @@ public final class Ledger: @unchecked Sendable {
         }
     }
 
+    /// Upserts part of a scan, stored under `scope`. Never marks anything removed: that is
+    /// left to `finishScan`, once the scan has completed.
+    public func recordChunk(_ items: [SourceItem], scope: String, at date: Date) throws {
+        guard !items.isEmpty else { return }
+        try queue.sync {
+            try exec("BEGIN IMMEDIATE")
+            do {
+                try upsert(items, scope: scope, at: date)
+                try exec("COMMIT")
+            } catch {
+                try? exec("ROLLBACK")
+                throw error
+            }
+        }
+    }
+
+    /// Ends a scan that completed without error or cancellation: of the items stored under
+    /// `scope` and not removed, those whose id is not in `seen` are marked removed at the
+    /// source if they are of one of `kinds` (nil: of any kind; a full scan), or if their id
+    /// starts with one of `idPrefixes`. Nothing else is touched.
+    public func finishScan(scope: String, seen: Set<String>, kinds: Set<ItemKind>?,
+                           idPrefixes: [String] = [], at date: Date) throws {
+        if let kinds, kinds.isEmpty, idPrefixes.isEmpty { return }
+        try queue.sync {
+            try exec("BEGIN IMMEDIATE")
+            do {
+                try exec("CREATE TEMP TABLE IF NOT EXISTS scan_seen(id TEXT NOT NULL PRIMARY KEY)")
+                try exec("DELETE FROM temp.scan_seen")
+                let insert = try prepare("INSERT OR IGNORE INTO temp.scan_seen(id) VALUES(?)", [])
+                defer { sqlite3_finalize(insert) }
+                for id in seen {
+                    try bind(insert, [.text(id)])
+                    guard sqlite3_step(insert) == SQLITE_DONE else { throw failure() }
+                    sqlite3_reset(insert)
+                }
+                let removedAt = Bind.real(date.timeIntervalSince1970)
+                let unseen = "scope = ? AND removed_at IS NULL AND id NOT IN (SELECT id FROM temp.scan_seen)"
+                if let kinds {
+                    let sorted = kinds.map(\.rawValue).sorted()
+                    if !sorted.isEmpty {
+                        let marks = Array(repeating: "?", count: sorted.count).joined(separator: ", ")
+                        try run("UPDATE items SET removed_at = ? WHERE \(unseen) AND kind IN (\(marks))",
+                                [removedAt, .text(scope)] + sorted.map(Bind.text))
+                    }
+                } else {
+                    try run("UPDATE items SET removed_at = ? WHERE \(unseen)", [removedAt, .text(scope)])
+                }
+                for prefix in idPrefixes where !prefix.isEmpty {
+                    try run("UPDATE items SET removed_at = ? WHERE \(unseen) AND id >= ? AND id < ?",
+                            [removedAt, .text(scope), .text(prefix), .text(prefix + "\u{10FFFF}")])
+                }
+                try exec("DELETE FROM temp.scan_seen")
+                try exec("COMMIT")
+            } catch {
+                try? exec("ROLLBACK")
+                throw error
+            }
+        }
+    }
+
+    private func upsert(_ items: [SourceItem], scope: String, at date: Date) throws {
+        let upsert = try prepare("""
+            INSERT INTO items(id, kind, scope, name, grp, date, size, fingerprint, last_seen, removed_at)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+            ON CONFLICT(id, kind) DO UPDATE SET scope = excluded.scope, name = excluded.name, grp = excluded.grp,
+                date = excluded.date, size = excluded.size, fingerprint = excluded.fingerprint,
+                last_seen = excluded.last_seen, removed_at = NULL
+            """, [])
+        defer { sqlite3_finalize(upsert) }
+        for item in items {
+            try bind(upsert, [.text(item.id), .text(item.kind.rawValue), .text(scope), .text(item.name),
+                              item.group.map(Bind.text) ?? .null, .real(item.date.timeIntervalSince1970),
+                              .int(item.size), .text(item.fingerprint), .real(date.timeIntervalSince1970)])
+            guard sqlite3_step(upsert) == SQLITE_DONE else { throw failure() }
+            sqlite3_reset(upsert)
+        }
+    }
+
+    // MARK: Scan state
+
+    /// What a scope's last scans left: the change token to ask for changes since, and when
+    /// the last full scan started. Both nil until a full scan of it completes.
+    public func scanState(scope: String) throws -> (changeToken: Data?, lastFullScan: Date?) {
+        try queue.sync {
+            let token = try query("SELECT value FROM state WHERE key = ?", [.text("changeToken:" + scope)]) {
+                $0.blob(0)
+            }.first ?? nil
+            let date = try query("SELECT value FROM state WHERE key = ?", [.text("lastFullScan:" + scope)]) {
+                $0.optionalReal(0)
+            }.first ?? nil
+            return (changeToken: token, lastFullScan: date.map(Date.init(timeIntervalSince1970:)))
+        }
+    }
+
+    /// Keeps the token taken before a scan of `scope` that completed and, for a full scan,
+    /// when it started. A nil token is forgotten, so the next scan is a full one.
+    public func recordScanState(scope: String, changeToken: Data?, fullScanStarted: Date?) throws {
+        try queue.sync {
+            try exec("BEGIN IMMEDIATE")
+            do {
+                if let changeToken {
+                    try run("INSERT INTO state(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            [.text("changeToken:" + scope), .blob(changeToken)])
+                } else {
+                    try run("DELETE FROM state WHERE key = ?", [.text("changeToken:" + scope)])
+                }
+                if let fullScanStarted {
+                    try run("INSERT INTO state(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                            [.text("lastFullScan:" + scope), .real(fullScanStarted.timeIntervalSince1970)])
+                }
+                try exec("COMMIT")
+            } catch {
+                try? exec("ROLLBACK")
+                throw error
+            }
+        }
+    }
+
+    /// Call only on the queue, inside a transaction.
+    private func forgetScanState(scope: String) throws {
+        try run("DELETE FROM state WHERE key IN (?, ?)", [.text("changeToken:" + scope), .text("lastFullScan:" + scope)])
+    }
+
     // MARK: Copying
 
     /// Not removed at the source, and either never copied to this destination or copied
-    /// with a different fingerprint. Newest first.
-    public func pending(for destination: DestinationID, limit: Int) throws -> [SourceItem] {
+    /// with a different fingerprint. Newest first. Items of the scopes in `excluding` are
+    /// left out (sources that can't be read just now).
+    public func pending(for destination: DestinationID, limit: Int,
+                        excluding scopes: Set<String> = []) throws -> [SourceItem] {
         try queue.sync {
-            try query("""
+            let sorted = scopes.sorted()
+            let marks = Array(repeating: "?", count: sorted.count).joined(separator: ", ")
+            return try query("""
                 SELECT i.id, i.kind, i.scope, i.name, i.grp, i.date, i.size, i.fingerprint
                 FROM items i LEFT JOIN copies c
                   ON c.item_id = i.id AND c.kind = i.kind AND c.destination = ?
                 WHERE i.removed_at IS NULL AND (c.fingerprint IS NULL OR c.fingerprint != i.fingerprint)
+                  \(sorted.isEmpty ? "" : "AND i.scope NOT IN (\(marks))")
                 ORDER BY i.date DESC, i.id
                 LIMIT ?
-                """, [.text(destination), .int(Int64(limit))]) { row in
+                """, [.text(destination)] + sorted.map(Bind.text) + [.int(Int64(limit))]) { row in
                 SourceItem(id: row.text(0), kind: ItemKind(rawValue: row.text(1)) ?? .photo,
                            scope: row.text(2), name: row.text(3), group: row.optionalText(4),
                            date: Date(timeIntervalSince1970: row.real(5)), size: row.int(6),
@@ -467,7 +589,7 @@ public final class Ledger: @unchecked Sendable {
     // MARK: SQLite plumbing (call only on the queue, or during init)
 
     private enum Bind {
-        case text(String), int(Int64), real(Double), null
+        case text(String), int(Int64), real(Double), blob(Data), null
     }
 
     private struct Row {
@@ -478,6 +600,12 @@ public final class Ledger: @unchecked Sendable {
         }
         func int(_ i: Int32) -> Int64 { sqlite3_column_int64(stmt, i) }
         func real(_ i: Int32) -> Double { sqlite3_column_double(stmt, i) }
+        func blob(_ i: Int32) -> Data? {
+            guard sqlite3_column_type(stmt, i) == SQLITE_BLOB else { return nil }
+            let count = Int(sqlite3_column_bytes(stmt, i))
+            guard count > 0, let bytes = sqlite3_column_blob(stmt, i) else { return Data() }
+            return Data(bytes: bytes, count: count)
+        }
         func optionalReal(_ i: Int32) -> Double? {
             sqlite3_column_type(stmt, i) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, i)
         }
@@ -506,6 +634,8 @@ public final class Ledger: @unchecked Sendable {
             case .text(let s): rc = sqlite3_bind_text(stmt, i, s, -1, transient)
             case .int(let n): rc = sqlite3_bind_int64(stmt, i, n)
             case .real(let d): rc = sqlite3_bind_double(stmt, i, d)
+            case .blob(let d):
+                rc = d.withUnsafeBytes { sqlite3_bind_blob(stmt, i, $0.baseAddress, Int32($0.count), transient) }
             case .null: rc = sqlite3_bind_null(stmt, i)
             }
             guard rc == SQLITE_OK else { throw failure() }

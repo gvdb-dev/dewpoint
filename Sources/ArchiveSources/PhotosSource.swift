@@ -6,7 +6,7 @@ import Photos
 /// files and burst frames, plus Shared Albums (reduced size, as Apple keeps them).
 /// Item ids are "<localIdentifier>#<resource type raw value>", so a Live Photo is two
 /// items that sit side by side.
-public final class PhotosSource: Source, AlbumListing {
+public final class PhotosSource: ChangeTracking, AlbumListing {
     public let kinds: Set<ItemKind> = [.photo, .sharedPhoto]
     public let folderName: String? = nil
     public let scope = "photos"
@@ -21,43 +21,135 @@ public final class PhotosSource: Source, AlbumListing {
 
     // MARK: Scan
 
-    public func scan() async throws -> [SourceItem] {
+    /// Every asset, newest first, then Shared Albums, handed over in chunks as they are read.
+    public func scan(into sink: ScanSink) async throws {
         try Self.checkAccess()
         let includeShared = includeShared
-        let cancelled = CancelFlag()
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[SourceItem], Error>) in
-                DispatchQueue.global(qos: .utility).async {
-                    do { continuation.resume(returning: try Self.walk(includeShared: includeShared, cancelled: cancelled)) }
-                    catch { continuation.resume(throwing: error) }
-                }
-            }
-        } onCancel: {
-            cancelled.set()
+        try await runWalk(into: sink) { cancelled, emit in
+            try Self.walk(includeShared: includeShared, cancelled: cancelled, emit: emit)
         }
     }
 
-    private static func walk(includeShared: Bool, cancelled: CancelFlag) throws -> [SourceItem] {
-        var items: [SourceItem] = []
+    private static func walk(includeShared: Bool, cancelled: CancelFlag,
+                             emit: @escaping @Sendable (ScanEvent) -> Void) throws {
+        var chunk = ChunkBuffer(emit)
+        var seen: Set<String> = []
         let library = PHAsset.fetchAssets(with: fetchOptions(sources: [.typeUserLibrary]))
         try visit(library, cancelled: cancelled) { asset in
-            items += Self.items(for: asset, kind: .photo, group: nil)
+            let items = Self.items(for: asset, kind: .photo, group: nil)
+            if includeShared { for item in items { seen.insert(item.id) } }
+            chunk.append(contentsOf: items)
         }
+        chunk.flush()
+        guard includeShared else { return }
+        try walkSharedAlbums(seen: &seen, cancelled: cancelled, chunk: &chunk)
+        chunk.flush()
+    }
 
-        guard includeShared else { return items }
-        var seen = Set(items.map(\.id))
+    /// Every Shared Album's assets, each item once (the first album it is in names its
+    /// folder), leaving out the ids in `seen`.
+    private static func walkSharedAlbums(seen: inout Set<String>, cancelled: CancelFlag,
+                                         chunk: inout ChunkBuffer) throws {
         let albums = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumCloudShared, options: nil)
         for index in 0..<albums.count {
+            if cancelled.isSet { throw CancellationError() }
             let album = albums.object(at: index)
             let title = album.localizedTitle ?? "Shared Album"
             let assets = PHAsset.fetchAssets(in: album, options: fetchOptions(sources: [.typeCloudShared]))
             try visit(assets, cancelled: cancelled) { asset in
                 for item in Self.items(for: asset, kind: .sharedPhoto, group: title) where seen.insert(item.id).inserted {
-                    items.append(item)
+                    chunk.append(item)
                 }
             }
         }
-        return items
+    }
+
+    // MARK: Changes
+
+    public func changeToken() async -> Data? {
+        guard (try? Self.checkAccess()) != nil else { return nil }
+        let token = PHPhotoLibrary.shared().currentChangeToken
+        return try? NSKeyedArchiver.archivedData(withRootObject: token, requiringSecureCoding: true)
+    }
+
+    /// The library's assets added or changed since `token`, read again with their
+    /// resources, and those deleted; Shared Albums, whose changes aren't reported, in full.
+    public func scanChanges(since token: Data, into sink: ScanSink) async throws -> ScanSummary {
+        try Self.checkAccess()
+        let includeShared = includeShared
+        try await runWalk(into: sink) { cancelled, emit in
+            try Self.walkChanges(since: token, includeShared: includeShared, cancelled: cancelled, emit: emit)
+        }
+        return ScanSummary(completeKinds: [.sharedPhoto])
+    }
+
+    private static func walkChanges(since data: Data, includeShared: Bool, cancelled: CancelFlag,
+                                    emit: @escaping @Sendable (ScanEvent) -> Void) throws {
+        let changes = try changedIdentifiers(since: data, cancelled: cancelled)
+        let options = fetchOptions(sources: [.typeUserLibrary])
+        // An asset said to be deleted that is still there is read again instead: only what
+        // is really gone is marked so.
+        let stillThere = PHAsset.fetchAssets(withLocalIdentifiers: Array(changes.deleted), options: options)
+        var reread = changes.changed
+        for index in 0..<stillThere.count { reread.insert(stillThere.object(at: index).localIdentifier) }
+        let deleted = changes.deleted.subtracting(reread)
+
+        var chunk = ChunkBuffer(emit)
+        var found: [String] = []
+        if !reread.isEmpty {
+            let assets = PHAsset.fetchAssets(withLocalIdentifiers: Array(reread), options: options)
+            try visit(assets, cancelled: cancelled) { asset in
+                found.append(asset.localIdentifier)
+                chunk.append(contentsOf: Self.items(for: asset, kind: .photo, group: nil))
+            }
+        }
+        chunk.flush()
+        // Each asset read again now has exactly the items just recorded; one that could not
+        // be read is left as it is, for the next full scan.
+        emit(.gone(found.map { "\($0)#" } + deleted.sorted().map { "\($0)#" }))
+        guard includeShared else { return }
+        var seen: Set<String> = []
+        try walkSharedAlbums(seen: &seen, cancelled: cancelled, chunk: &chunk)
+        chunk.flush()
+    }
+
+    /// Asset ids added or changed, and deleted, since the archived token. Throws
+    /// `ChangesUnavailable` if the token can't be read or used, or the history is incomplete.
+    private static func changedIdentifiers(since data: Data, cancelled: CancelFlag) throws
+        -> (changed: Set<String>, deleted: Set<String>) {
+        let token: PHPersistentChangeToken
+        do {
+            guard let decoded = try NSKeyedUnarchiver.unarchivedObject(ofClass: PHPersistentChangeToken.self, from: data)
+            else { throw ChangesUnavailable("the saved change token is empty") }
+            token = decoded
+        } catch let error as ChangesUnavailable {
+            throw error
+        } catch {
+            throw ChangesUnavailable("the saved change token can't be read")
+        }
+        let result: PHPersistentChangeFetchResult
+        do {
+            result = try PHPhotoLibrary.shared().fetchPersistentChanges(since: token)
+        } catch {
+            throw ChangesUnavailable(error.localizedDescription)
+        }
+        var changed: Set<String> = []
+        var deleted: Set<String> = []
+        for change in result {
+            if cancelled.isSet { throw CancellationError() }
+            try autoreleasepool {
+                let details: PHPersistentObjectChangeDetails
+                do {
+                    details = try change.changeDetails(for: .asset)
+                } catch {
+                    throw ChangesUnavailable(error.localizedDescription)
+                }
+                changed.formUnion(details.insertedLocalIdentifiers)
+                changed.formUnion(details.updatedLocalIdentifiers)
+                deleted.formUnion(details.deletedLocalIdentifiers)
+            }
+        }
+        return (changed: changed.subtracting(deleted), deleted: deleted)
     }
 
     /// Calls `body` for each asset, checking for cancellation every `cancelCheckInterval`.
@@ -181,11 +273,13 @@ public final class PhotosSource: Source, AlbumListing {
 
     // MARK: Helpers
 
+    /// Newest first, so a long scan records the newest items first and they are copied first.
     private static func fetchOptions(sources: PHAssetSourceType) -> PHFetchOptions {
         let options = PHFetchOptions()
         options.includeAllBurstAssets = true
         options.includeHiddenAssets = true
         options.includeAssetSourceTypes = sources
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
         return options
     }
 

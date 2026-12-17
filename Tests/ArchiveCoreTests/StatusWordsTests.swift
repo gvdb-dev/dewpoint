@@ -36,6 +36,20 @@ import Testing
         #expect(words(.copying(remaining: 0, eta: nil)) == "Copying")
     }
 
+    @Test func soFarWords() {
+        #expect(words(.copying(remaining: 1_240, eta: 20 * 60, soFar: true)) == "Copying, 1,240 left so far, about 20 min")
+        #expect(words(.copying(remaining: 1_240, eta: nil, soFar: true)) == "Copying, 1,240 left so far")
+        #expect(words(.copying(remaining: 0, eta: nil, soFar: true)) == "Copying")
+        #expect(words(.checking) == "Checking for new files\u{2026}")
+    }
+
+    @Test func scanDurations() {
+        #expect(StatusWords.duration(0.4) == "0 s")
+        #expect(StatusWords.duration(40) == "40 s")
+        #expect(StatusWords.duration(400) == "6 min 40 s")
+        #expect(StatusWords.duration(7_500) == "2 h 5 min")
+    }
+
     @Test func timeLeft() {
         #expect(StatusWords.timeLeft(5) == "about 1 min")
         #expect(StatusWords.timeLeft(19 * 60 + 1) == "about 20 min")

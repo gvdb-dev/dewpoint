@@ -8,7 +8,8 @@ public enum ArchiveStatus: Equatable, Sendable {
     /// Scanning the sources for new files, or (in a full run) checking every copy is still
     /// at the destination. Not yet known to be caught up.
     case checking
-    case copying(remaining: Int, eta: TimeInterval?)
+    /// `remaining` counts the items known to be pending; `soFar` while a scan may still find more.
+    case copying(remaining: Int, eta: TimeInterval?, soFar: Bool = false)
     /// The destination is away (NAS off). Quiet: nothing for the user to do.
     case waiting(lastSeen: Date?)
     case pausedLowDisk(free: Int64)

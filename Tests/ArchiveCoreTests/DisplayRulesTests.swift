@@ -218,3 +218,73 @@ private extension ArchiveStatus {
         return ""
     }
 }
+
+@Suite struct PartialFilesTests {
+    let now = Date()
+    let id = UUID().uuidString
+
+    @Test func onlyOurOwnOldPartials() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("partials-\(UUID().uuidString)")
+        let fm = FileManager.default
+        try fm.createDirectory(at: root.appendingPathComponent("Photos/2026/12"), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        func make(_ path: String, age: TimeInterval) throws {
+            let url = root.appendingPathComponent(path)
+            try Data("x".utf8).write(to: url)
+            try fm.setAttributes([.modificationDate: now.addingTimeInterval(-age)], ofItemAtPath: url.path)
+        }
+        let old = ".partial-\(id)-IMG_1.jpg"
+        try make(old, age: 7200)
+        try make("Photos/2026/12/.partial-\(UUID().uuidString)-IMG_2.jpg", age: 7200)
+        let fresh = ".partial-\(UUID().uuidString)-IMG_3.jpg"
+        try make(fresh, age: 60)
+        try make(".partial-notauuid-IMG_4.jpg", age: 7200)
+        try make(".partial-\(id)", age: 7200)
+        try make("IMG_5.jpg", age: 7200)
+        try make("Photos/.dewpoint-probe-\(id)", age: 7200)
+        let lookAlikeDir = ".partial-\(UUID().uuidString)-folder"
+        try fm.createDirectory(at: root.appendingPathComponent(lookAlikeDir), withIntermediateDirectories: true)
+        try make("\(lookAlikeDir)/.partial-\(UUID().uuidString)-inside.jpg", age: 7200)
+        try fm.createSymbolicLink(atPath: root.appendingPathComponent(".partial-\(UUID().uuidString)-link").path,
+                                  withDestinationPath: root.appendingPathComponent("IMG_5.jpg").path)
+
+        #expect(PartialFiles.sweep(root: root, now: now) == 3)
+        #expect(!fm.fileExists(atPath: root.appendingPathComponent(old).path))
+        #expect(try fm.contentsOfDirectory(atPath: root.appendingPathComponent(lookAlikeDir).path).isEmpty)
+        #expect(try fm.contentsOfDirectory(atPath: root.appendingPathComponent("Photos/2026/12").path).isEmpty)
+        #expect(fm.fileExists(atPath: root.appendingPathComponent(fresh).path))
+        #expect(fm.fileExists(atPath: root.appendingPathComponent(".partial-notauuid-IMG_4.jpg").path))
+        #expect(fm.fileExists(atPath: root.appendingPathComponent(".partial-\(id)").path))
+        #expect(fm.fileExists(atPath: root.appendingPathComponent("IMG_5.jpg").path))
+        #expect(fm.fileExists(atPath: root.appendingPathComponent(lookAlikeDir).path))
+        #expect(fm.fileExists(atPath: root.appendingPathComponent("Photos/.dewpoint-probe-\(id)").path))
+    }
+
+    @Test func namesMustParse() {
+        let old = now.addingTimeInterval(-3601)
+        #expect(PartialFiles.isLeftover(name: ".partial-\(id)-a b.jpg", modified: old, now: now))
+        #expect(!PartialFiles.isLeftover(name: ".partial-\(id)-a", modified: now.addingTimeInterval(-60), now: now))
+        #expect(!PartialFiles.isLeftover(name: ".partial-\(id)_a", modified: old, now: now))
+        #expect(!PartialFiles.isLeftover(name: "partial-\(id)-a", modified: old, now: now))
+    }
+
+    @Test func sweepCadence() {
+        #expect(PartialFiles.sweepDue(lastSweep: nil, now: now))
+        #expect(!PartialFiles.sweepDue(lastSweep: now.addingTimeInterval(-600), now: now))
+        #expect(!PartialFiles.sweepDue(lastSweep: now.addingTimeInterval(-86399), now: now))
+        #expect(PartialFiles.sweepDue(lastSweep: now.addingTimeInterval(-86400), now: now))
+        #expect(PartialFiles.sweepDue(lastSweep: now.addingTimeInterval(600), now: now))
+    }
+}
+
+@Suite struct LateAnswerTests {
+    let now = utc("2026-12-17T09:00:00Z")
+
+    @Test func lateAnswerCountsAsThere() {
+        #expect(DisplayRules.lateAnswerCountsAsThere(endedPresentAt: now.addingTimeInterval(-1), now: now))
+        #expect(DisplayRules.lateAnswerCountsAsThere(endedPresentAt: now.addingTimeInterval(-120), now: now))
+        #expect(!DisplayRules.lateAnswerCountsAsThere(endedPresentAt: now.addingTimeInterval(-121), now: now))
+        #expect(!DisplayRules.lateAnswerCountsAsThere(endedPresentAt: nil, now: now))
+        #expect(!DisplayRules.lateAnswerCountsAsThere(endedPresentAt: now.addingTimeInterval(5), now: now))
+    }
+}

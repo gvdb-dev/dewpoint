@@ -12,6 +12,11 @@ import Foundation
 /// went away mid-probe) are removed; nothing else is.
 /// All of it runs on a thread of its own and must finish within `timeout`, or the
 /// destination counts as away. The caller (the main thread, the engine) never waits longer.
+/// A check that ends present after the limit (a share mounted again slowly) is remembered
+/// and reported through `latePresent`, and the next resolve uses it at once.
+///
+/// After a good probe, `.partial-<uuid>-*` temp files over an hour old anywhere under the
+/// folder are removed too, on a thread of their own, once per launch and then once a day.
 final class BookmarkResolver: DestinationResolver, @unchecked Sendable {
     static let timeout: TimeInterval = 10
 
@@ -21,18 +26,34 @@ final class BookmarkResolver: DestinationResolver, @unchecked Sendable {
     private var checking: Set<DestinationID> = []
     /// The folder each destination resolved to, with its security-scoped access started.
     private var accessing: [DestinationID: URL] = [:]
+    /// Checks that timed out and later ended present: when, and the folder.
+    private var lateAnswers: [DestinationID: (at: Date, url: URL)] = [:]
+    private var lastSweeps: [DestinationID: Date] = [:]
+    private var sweeping: Set<DestinationID> = []
     private let log: @Sendable (String) -> Void
     private let bookmarkRefreshed: @Sendable (DestinationID, Data) -> Void
+    private let latePresent: @Sendable (DestinationID) -> Void
 
     /// `bookmarkRefreshed` is handed new bookmark data when macOS says the old one is stale
     /// but it still resolved; it should be saved in place of the old one.
+    /// `latePresent` is called when a check that had timed out ends present.
     init(log: @escaping @Sendable (String) -> Void,
-         bookmarkRefreshed: @escaping @Sendable (DestinationID, Data) -> Void) {
+         bookmarkRefreshed: @escaping @Sendable (DestinationID, Data) -> Void,
+         latePresent: @escaping @Sendable (DestinationID) -> Void = { _ in }) {
         self.log = log
         self.bookmarkRefreshed = bookmarkRefreshed
+        self.latePresent = latePresent
     }
 
     func resolve(_ d: Destination) async -> Result<URL, DestinationProblem> {
+        let late: URL? = lock.withLock {
+            guard let answer = lateAnswers.removeValue(forKey: d.id) else { return nil }
+            return DisplayRules.lateAnswerCountsAsThere(endedPresentAt: answer.at, now: Date()) ? answer.url : nil
+        }
+        if let late {
+            log("\(d.name): using the answer that came after the time limit: present")
+            return .success(late)
+        }
         let started = lock.withLock { checking.insert(d.id).inserted }
         guard started else { return .failure(.away) }
         let answer = Answer()
@@ -43,6 +64,10 @@ final class BookmarkResolver: DestinationResolver, @unchecked Sendable {
                 lock.withLock { _ = checking.remove(d.id) }
                 if !answer.give(result) {
                     log("\(d.name): the check that timed out ended later with \(Self.describe(result))")
+                    if case .success(let url) = result {
+                        lock.withLock { lateAnswers[d.id] = (Date(), url) }
+                        latePresent(d.id)
+                    }
                 }
             }
             thread.name = "DewPoint presence check"
@@ -128,6 +153,7 @@ final class BookmarkResolver: DestinationResolver, @unchecked Sendable {
         }
         if error != 0 { return failed(error, root, d, "write the probe file") }
         removeLeftoverProbes(at: root, d)
+        sweepPartialsIfDue(at: root, d)
         return .success(root)
     }
 
@@ -146,6 +172,30 @@ final class BookmarkResolver: DestinationResolver, @unchecked Sendable {
                 log("\(d.name): couldn't remove the leftover probe file \(name): \(String(cString: strerror(errno)))")
             }
         }
+    }
+
+    /// Removes our own old `.partial-*` temp files, in the background, if one is due.
+    private func sweepPartialsIfDue(at root: URL, _ d: Destination) {
+        let now = Date()
+        let due = lock.withLock { () -> Bool in
+            guard !sweeping.contains(d.id), PartialFiles.sweepDue(lastSweep: lastSweeps[d.id], now: now) else {
+                return false
+            }
+            sweeping.insert(d.id)
+            lastSweeps[d.id] = now
+            return true
+        }
+        guard due else { return }
+        let thread = Thread { [self] in
+            let removed = PartialFiles.sweep(root: root, now: Date()) { [log] path, code in
+                log("\(d.name): couldn't remove the old temp file \(path): \(String(cString: strerror(code)))")
+            }
+            lock.withLock { _ = sweeping.remove(d.id) }
+            log("\(d.name): removed \(removed) old temp file\(removed == 1 ? "" : "s") left from earlier copies")
+        }
+        thread.name = "DewPoint temp file sweep"
+        thread.qualityOfService = .background
+        thread.start()
     }
 
     private func failed(_ code: Int32, _ root: URL, _ d: Destination, _ step: String) -> Result<URL, DestinationProblem> {

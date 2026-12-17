@@ -79,6 +79,18 @@ public enum DisplayRules {
         return now.timeIntervalSince(lastCheck) >= interval - slack || now < lastCheck
     }
 
+    /// How long an answer that came after the presence check's time limit stays usable.
+    public static let lateAnswerLife: TimeInterval = 120
+
+    /// A check that timed out and later ended present (a share being mounted again can take
+    /// longer than the limit): the next decision counts the destination as there at once,
+    /// rather than waiting for the next tick to find out again. Stale answers are ignored.
+    public static func lateAnswerCountsAsThere(endedPresentAt: Date?, now: Date) -> Bool {
+        guard let endedPresentAt else { return false }
+        let age = now.timeIntervalSince(endedPresentAt)
+        return age >= 0 && age <= lateAnswerLife
+    }
+
     /// Whether a check should start a run: a destination that has just appeared starts one
     /// at once, otherwise the schedule decides, and only if something is there to copy to.
     /// A manual schedule never starts one.
@@ -149,5 +161,53 @@ public enum ProbeFiles {
         let rest = name.dropFirst(prefix.count)
         guard UUID(uuidString: String(rest)) != nil else { return false }
         return now.timeIntervalSince(modified) > leftoverAge
+    }
+}
+
+/// DewPoint's own temp files, `.partial-<uuid>-<name>`. One is left behind when the app is
+/// quit or the NAS goes away mid-copy. Those over an hour old are removed after a good
+/// probe; nothing else is.
+public enum PartialFiles {
+    public static let prefix = ".partial-"
+    public static let leftoverAge: TimeInterval = 3600
+    public static let sweepInterval: TimeInterval = 24 * 3600
+
+    /// Whether `name` is `.partial-<UUID>-<anything>` and was last changed over an hour ago.
+    public static func isLeftover(name: String, modified: Date, now: Date) -> Bool {
+        guard name.hasPrefix(prefix) else { return false }
+        let rest = name.dropFirst(prefix.count)
+        let uuidLength = 36
+        guard rest.count > uuidLength else { return false }
+        let uuidEnd = rest.index(rest.startIndex, offsetBy: uuidLength)
+        guard rest[uuidEnd] == "-", UUID(uuidString: String(rest[..<uuidEnd])) != nil else { return false }
+        return now.timeIntervalSince(modified) > leftoverAge
+    }
+
+    /// One sweep per destination per app launch (`lastSweep` is nil until it has happened),
+    /// then once a day, so a big archive isn't walked at every check.
+    public static func sweepDue(lastSweep: Date?, now: Date) -> Bool {
+        guard let lastSweep else { return true }
+        return now.timeIntervalSince(lastSweep) >= sweepInterval || now < lastSweep
+    }
+
+    /// Removes old `.partial-<uuid>-*` regular files anywhere under `root`. Symbolic links
+    /// and directories are never followed or removed. Returns how many were removed.
+    public static func sweep(root: URL, now: Date, failed: (String, Int32) -> Void = { _, _ in }) -> Int {
+        var removed = 0
+        var pending = [root.path]
+        while let dir = pending.popLast() {
+            guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir) else { continue }
+            for name in names {
+                let path = dir + "/" + name
+                var info = stat()
+                guard lstat(path, &info) == 0 else { continue }
+                if info.st_mode & S_IFMT == S_IFDIR { pending.append(path); continue }
+                guard info.st_mode & S_IFMT == S_IFREG else { continue }
+                let modified = Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec))
+                guard isLeftover(name: name, modified: modified, now: now) else { continue }
+                if unlink(path) == 0 { removed += 1 } else { failed(path, errno) }
+            }
+        }
+        return removed
     }
 }

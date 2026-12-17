@@ -90,6 +90,9 @@ final class AppModel {
             log: { line in log.write(line) },
             bookmarkRefreshed: { [weak self] id, data in
                 Task { @MainActor in self?.renewDestinationBookmark(id, data) }
+            },
+            latePresent: { [weak self] id in
+                Task { @MainActor in self?.destinationAnsweredLate(id) }
             })
         log.write("DewPoint \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "") started"
                   + (settings.setupDone ? "" : ", not set up yet"))
@@ -353,6 +356,14 @@ final class AppModel {
                                               lastRun: settings.lastRun, now: Date()) {
             startRun(full: false, reason: appeared ? "destination appeared" : "schedule")
         }
+    }
+
+    /// A presence check that had timed out ended present (a slow remount): look again now,
+    /// not at the next tick. The resolver hands back the answer it already has.
+    private func destinationAnsweredLate(_ id: DestinationID) {
+        guard settings.setupDone, engine != nil, activeDestinations.contains(where: { $0.id == id }) else { return }
+        lastChecks[id] = nil
+        enqueue { [weak self] in await self?.checkPresence(forceRun: false) }
     }
 
     private static func describe(_ presence: Presence) -> String {

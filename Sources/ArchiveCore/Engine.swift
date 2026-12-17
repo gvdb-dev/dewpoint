@@ -941,7 +941,7 @@ public actor Engine {
             outcome = .skipped("Gone from the source before it could be copied.")
         } catch let error as SourceReadError {
             // The source's fault, not the destination's: listed, but not counted against it.
-            outcome = .skipped("Couldn't read it from \(StatusWords.scopeName(source.scope)): \(Self.shortReason(error.underlying))")
+            outcome = .skipped(Self.sourceReadReason(scope: source.scope, error: error.underlying))
         } catch WriteError.sizeMismatch {
             outcome = .skipped("Changed at the source while it was being copied.")
         } catch WriteError.verifyFailed {
@@ -1129,6 +1129,11 @@ public actor Engine {
     }
 
     /// The error's description, at most 80 characters.
+    /// Why an item couldn't be read from its source, as its problem says it.
+    public static func sourceReadReason(scope: String, error: Error) -> String {
+        "Couldn't read it from \(StatusWords.scopeName(scope)): \(shortReason(error))"
+    }
+
     private static func shortReason(_ error: Error) -> String {
         let text: String
         if case WriteError.io(let message) = error { text = message } else { text = error.localizedDescription }

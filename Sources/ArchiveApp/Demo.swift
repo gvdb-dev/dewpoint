@@ -106,12 +106,16 @@ struct DemoState {
             ItemProblem(name: "Garden plan.pdf", scope: "drive",
                         reason: "Didn't match its checksum when checked. Copying it again.",
                         when: now - 29 * 60, itemID: "demo-garden-plan", kind: .driveFile),
+            // Worded by the engine itself, from the errors Photos and the file system give.
             ItemProblem(name: "IMG_2041.HEIC", scope: "photos",
-                        reason: "Couldn't be read from Photos: the original isn't downloaded yet.",
+                        reason: Engine.sourceReadReason(scope: "photos",
+                                                        error: NSError(domain: "PHPhotosErrorDomain", code: 3164)),
                         when: now - 52 * 60, itemID: "demo-img-2041", kind: .photo),
-            ItemProblem(name: "Tax return 2025.pdf", scope: "folder:Scans",
-                        reason: "Couldn't read it from Scans: you don't have permission to open it.",
-                        when: now - 2 * 3600 - 8 * 60, itemID: "demo-tax-return", kind: .folderFile),
+            ItemProblem(name: "Lease signed.pdf", scope: "folder:Scans",
+                        reason: Engine.sourceReadReason(scope: "folder:Scans", error: NSError(
+                            domain: NSCocoaErrorDomain, code: NSFileReadNoPermissionError,
+                            userInfo: [NSFilePathErrorKey: "/Users/demo/Documents/Scans/Lease signed.pdf"])),
+                        when: now - 2 * 3600 - 8 * 60, itemID: "demo-lease", kind: .folderFile),
         ]]
     }
 }

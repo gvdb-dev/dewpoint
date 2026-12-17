@@ -82,7 +82,8 @@ struct SetupSteps: View {
             VStack(spacing: 14) {
                 SetupStep(number: 1, title: "Photos access",
                           text: "DewPoint reads your library through Photos, and never changes anything in it.",
-                          done: model.settings.photosOn && model.photosAccess == .authorized) {
+                          done: model.settings.photosOn && model.photosAccess == .authorized,
+                          warning: model.settings.photosOn && model.photosAccess == .limited) {
                     PhotosRows(model: model)
                 }
                 SetupStep(number: 2, title: "iCloud Drive",
@@ -113,12 +114,14 @@ private struct SetupStep<Content: View>: View {
     let title: String
     let text: String
     let done: Bool
+    /// Something here keeps the step from working (Photos access limited to some photos).
+    var warning = false
     @ViewBuilder var content: Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top, spacing: 11) {
-                StepBadge(number: number, done: done)
+                StepBadge(number: number, done: done, warning: warning)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(.system(size: 13.5, weight: .semibold))
                     Text(text)
@@ -132,26 +135,33 @@ private struct SetupStep<Content: View>: View {
             .padding(.top, 12)
             .padding(.bottom, 10)
             .accessibilityElement(children: .combine)
-            .accessibilityLabel("Step \(number), \(title)\(done ? ", done" : ""). \(text)")
+            .accessibilityLabel("Step \(number), \(title)\(done ? ", done" : warning ? ", needs a look" : ""). \(text)")
             Divider().padding(.horizontal, 12)
             content
         }
         .card(padding: nil)
         .overlay {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(done ? Palette.done.opacity(0.35) : .clear, lineWidth: 1)
+                .strokeBorder(done ? Palette.done.opacity(0.35) : warning ? Palette.warning.opacity(0.4) : .clear, lineWidth: 1)
         }
     }
 }
 
-/// A step's number in a ring, or a green tick once the step is done.
+/// A step's number in a ring, a green tick once the step is done, or an orange mark when
+/// something keeps it from working.
 private struct StepBadge: View {
     let number: Int
     let done: Bool
+    var warning = false
 
     var body: some View {
         ZStack {
-            if done {
+            if warning {
+                Circle().fill(Palette.warning.gradient)
+                Image(systemName: "exclamationmark")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(.white)
+            } else if done {
                 Circle().fill(Palette.done.gradient)
                 Image(systemName: "checkmark")
                     .font(.system(size: 12, weight: .bold))

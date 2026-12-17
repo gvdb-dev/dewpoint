@@ -62,6 +62,17 @@ enum DemoShots {
             write(await capture(ProblemsView(model: model)), "\(prefix)-problems-empty", to: folder)
             model.showProblems(for: DemoState.synology)
         }
+        // Increase Contrast, in light and dark, for the panel and every Settings tab.
+        for (appearance, prefix) in [(NSAppearance.Name.accessibilityHighContrastAqua, "check-contrast"),
+                                     (.accessibilityHighContrastDarkAqua, "check-contrast-dark")] {
+            NSApp.appearance = NSAppearance(named: appearance)
+            write(await capture(PopoverView(model: model).environment(\._colorSchemeContrast, .increased)),
+                  "\(prefix)-panel", to: folder)
+            for tab in SettingsTab.allCases {
+                write(await capture(settings(model, tab).environment(\._colorSchemeContrast, .increased)),
+                      "\(prefix)-settings-\(tab.rawValue)", to: folder)
+            }
+        }
         NSApp.appearance = NSAppearance(named: .aqua)
     }
 
@@ -80,7 +91,11 @@ enum DemoShots {
             print("Couldn't draw \(name)")
             return
         }
-        try? png.write(to: folder.appendingPathComponent("\(name).png"))
+        do {
+            try png.write(to: folder.appendingPathComponent("\(name).png"))
+        } catch {
+            print("Couldn't write \(name): \(error)")
+        }
     }
 
     /// Draws a view in an offscreen window, at twice its size.

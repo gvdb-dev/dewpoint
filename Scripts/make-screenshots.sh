@@ -58,6 +58,21 @@ CHECK="$ROOT/build/screenshots/check"
 rm -rf "$CHECK"
 mkdir -p "$CHECK"
 find "$SHOTS" -maxdepth 1 \( -name 'dark-*.png' -o -name 'check-*.png' \) -exec mv {} "$CHECK" \;
+missing=0
+for prefix in check dark check-contrast check-contrast-dark; do
+    names="panel settings-sources settings-destinations settings-schedule settings-general"
+    case "$prefix" in check|dark) names="$names problems problems-empty setup pro-offer" ;; esac
+    for name in $names; do
+        if [ ! -s "$CHECK/$prefix-$name.png" ]; then
+            echo "$prefix-$name.png wasn't made." >&2
+            missing=1
+        fi
+    done
+done
+if [ "$missing" = 1 ]; then
+    echo "Some pictures for checking are missing; AppStore/Screenshots is unchanged." >&2
+    exit 1
+fi
 rm -rf "$ROOT/AppStore/Screenshots"
 mkdir -p "$ROOT/AppStore"
 mv "$SHOTS" "$ROOT/AppStore/Screenshots"

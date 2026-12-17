@@ -85,12 +85,18 @@ struct AppIcon: View {
 /// A soft rounded card behind grouped content.
 struct CardBackground: ViewModifier {
     var padding: CGFloat? = 12
+    @Environment(\.colorSchemeContrast) private var contrast
 
     func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         content
             .padding(padding.map { EdgeInsets(top: $0, leading: $0, bottom: $0, trailing: $0) } ?? EdgeInsets())
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(.quaternary.opacity(0.45), in: shape)
+            // With Increase Contrast, the card has an edge as well as a tint.
+            .overlay {
+                if contrast == .increased { shape.strokeBorder(.secondary, lineWidth: 1) }
+            }
     }
 }
 
@@ -213,6 +219,7 @@ struct RowSwitch: View {
 /// The whole app's state in a word, coloured.
 struct StatePill: View {
     let state: OverallState
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         Label(word, systemImage: symbol)
@@ -221,6 +228,7 @@ struct StatePill: View {
             .padding(.horizontal, 9)
             .padding(.vertical, 4)
             .background(tint.opacity(0.14), in: Capsule())
+            .overlay { if contrast == .increased { Capsule().strokeBorder(tint, lineWidth: 1) } }
     }
 
     private var word: String {

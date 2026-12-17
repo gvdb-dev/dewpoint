@@ -74,9 +74,11 @@ struct PopoverView: View {
             Spacer()
             Button { open("settings") } label: { Image(systemName: "gearshape") }
                 .help("Settings")
+                .accessibilityLabel("Settings")
                 .keyboardShortcut(",")
             Button { NSApplication.shared.terminate(nil) } label: { Image(systemName: "power") }
                 .help("Quit DewPoint")
+                .accessibilityLabel("Quit DewPoint")
                 .keyboardShortcut("q")
         }
         .buttonStyle(.borderless)
@@ -98,6 +100,7 @@ struct DestinationRow: View {
     let destination: Destination
     let now: Date
     let showProblems: () -> Void
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -141,8 +144,10 @@ struct DestinationRow: View {
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4)
                             .background(Color.orange.opacity(0.14), in: Capsule())
+                            .overlay { if contrast == .increased { Capsule().strokeBorder(.orange, lineWidth: 1) } }
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(StatusWords.problems(report.problemCount))
                     }
                     if report.auditDue > 0 {
                         NoteLine(symbol: "clock.arrow.circlepath", text: StatusWords.auditDue(report.auditDue))
@@ -157,8 +162,7 @@ struct DestinationRow: View {
                 NoteLine(symbol: "lock.fill", text: ProLimits.lockedDestination)
             }
         }
-        .padding(12)
-        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .card()
     }
 
     private func fraction(_ report: DestinationReport) -> Double {
@@ -227,6 +231,7 @@ private struct ProgressRing: View {
                 .foregroundStyle(.secondary)
         }
         .frame(width: 34, height: 34)
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(percent) copied and verified")
     }
 

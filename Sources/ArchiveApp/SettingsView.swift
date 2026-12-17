@@ -18,6 +18,11 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         }
     }
 
+    /// Command-1 to Command-4.
+    var shortcut: KeyEquivalent {
+        KeyEquivalent(Character(String((Self.allCases.firstIndex(of: self) ?? 0) + 1)))
+    }
+
     var symbol: String {
         switch self {
         case .sources: return "tray.full"
@@ -75,6 +80,7 @@ struct SettingsTabBar: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .keyboardShortcut(tab.shortcut, modifiers: .command)
                 .accessibilityLabel(tab.title)
                 .accessibilityAddTraits(selected ? [.isSelected] : [])
             }
@@ -207,7 +213,7 @@ struct FolderRows: View {
             }
             AddRow(title: "Add a Folder…") { result = model.addFolder() }
             if let notice = result.flatMap(model.notice(for:)) {
-                NoteLine(symbol: "sparkles", text: notice, tint: .orange).underRow()
+                NoteLine(symbol: result == .needsPro ? "sparkles" : "exclamationmark.triangle.fill", text: notice, tint: .orange).underRow()
             }
             if result == .needsPro { BuyProButton(model: model).underRow() }
             if !model.isPro, !model.settings.folders.isEmpty {
@@ -316,7 +322,8 @@ struct DestinationRows: View {
                 result = model.addDestination()
             }
             if let notice = result.flatMap(model.notice(for:)) {
-                NoteLine(symbol: "sparkles", text: notice, tint: .orange).underRow(tile: 30)
+                NoteLine(symbol: result == .needsPro ? "sparkles" : "exclamationmark.triangle.fill", text: notice, tint: .orange)
+                    .underRow(tile: 30)
             }
             if result == .needsPro { BuyProButton(model: model).underRow(tile: 30) }
         }
@@ -354,6 +361,7 @@ struct DestinationSettingsRow: View {
                 Spacer(minLength: 12)
                 Button("Choose Again…") { notice = model.notice(for: model.chooseDestinationAgain(destination.id)) }
                     .buttonStyle(.borderless)
+                    .foregroundStyle(Color.accentColor)
                     .font(.system(size: 12))
                     .help("For a folder that was moved or renamed. What was copied to it still counts.")
                 Button("Remove") { confirmRemove = true }

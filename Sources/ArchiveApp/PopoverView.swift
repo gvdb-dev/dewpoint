@@ -76,36 +76,39 @@ struct DestinationRow: View {
                 Text(model.statusText(for: destination, now: now))
                     .foregroundStyle(isAttention ? Color.orange : Color.primary)
                     .fixedSize(horizontal: false, vertical: true)
-                Text(model.lastCheckedText(for: destination, now: now))
-                    .font(.caption).foregroundStyle(.secondary)
-                if let report = model.reports[destination.id] {
-                    HStack(alignment: .top) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            ForEach(report.scopeCounts, id: \.scope) { count in
-                                Text("\(StatusWords.scopeName(count.scope)): \(count.summary)")
-                            }
-                        }
-                        Spacer(minLength: 8)
-                        if report.problemCount > 0 {
-                            Button(StatusWords.problems(report.problemCount), action: showProblems)
-                                .foregroundStyle(.orange)
-                        }
-                    }
-                    .font(.caption)
-                    if report.auditDue > 0 {
-                        Text(StatusWords.auditDue(report.auditDue)).font(.caption).foregroundStyle(.secondary)
-                    }
-                    if let error = report.checksumsError,
-                       model.statusText(for: destination, now: now) != StatusWords.checksumsError(error) {
-                        Text(StatusWords.checksumsError(error)).font(.caption).foregroundStyle(.orange)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
             } else {
+                // Not copied to without Pro, but still checked: what the checks find shows.
                 Text(ProLimits.lockedDestination).font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Text(model.lastCheckedText(for: destination, now: now))
-                    .font(.caption).foregroundStyle(.secondary)
+                if isAttention {
+                    Text(model.statusText(for: destination, now: now)).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Text(model.lastCheckedText(for: destination, now: now))
+                .font(.caption).foregroundStyle(.secondary)
+            if let report = model.reports[destination.id] {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(report.scopeCounts, id: \.scope) { count in
+                            Text("\(StatusWords.scopeName(count.scope)): \(count.summary)")
+                        }
+                    }
+                    Spacer(minLength: 8)
+                    if report.problemCount > 0 {
+                        Button(StatusWords.problems(report.problemCount), action: showProblems)
+                            .foregroundStyle(.orange)
+                    }
+                }
+                .font(.caption)
+                if report.auditDue > 0 {
+                    Text(StatusWords.auditDue(report.auditDue)).font(.caption).foregroundStyle(.secondary)
+                }
+                if let error = report.checksumsError,
+                   model.statusText(for: destination, now: now) != StatusWords.checksumsError(error) {
+                    Text(StatusWords.checksumsError(error)).font(.caption).foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
     }

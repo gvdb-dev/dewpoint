@@ -99,6 +99,20 @@ public enum StatusWords {
 
     /// Attention first (also for any listed problem), then copying or checking; caught up only when
     /// every destination that is there is caught up and the rest are away.
+    /// The menu bar icon with destinations checked but not copied to (without Pro): they
+    /// can only add attention (their own, or problems found in their copies), never make the
+    /// whole caught up, copying or waiting.
+    public static func overall(_ statuses: [ArchiveStatus?], hasProblems: Bool,
+                               locked: [ArchiveStatus?], lockedHasProblems: Bool) -> OverallState {
+        let state = overall(statuses, hasProblems: hasProblems)
+        guard state != .notSetUp else { return state }
+        let lockedAttention = locked.contains { status in
+            if case .needsAttention = status { return true }
+            return false
+        }
+        return lockedHasProblems || lockedAttention ? .needsAttention : state
+    }
+
     public static func overall(_ statuses: [ArchiveStatus?], hasProblems: Bool) -> OverallState {
         if statuses.isEmpty { return .notSetUp }
         if hasProblems { return .needsAttention }

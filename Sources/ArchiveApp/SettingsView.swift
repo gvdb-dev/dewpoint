@@ -22,7 +22,11 @@ struct SettingsView: View {
                 .tabItem { Label("General", systemImage: "gearshape") }
         }
         .frame(width: 560, height: 520)
-        .onAppear { model.refreshPhotosAccess() }
+        .onAppear {
+            model.refreshPhotosAccess()
+            // An Ask to Buy may have been declined, which sends nothing back.
+            model.pro.allowBuyingAgain()
+        }
     }
 }
 
@@ -352,7 +356,7 @@ struct BuyProButton: View {
                     buying = false
                 }
             }
-            .disabled(buying || model.pro.waitingForApproval)
+            .disabled(buying || model.pro.buyHeldBack)
             if model.pro.waitingForApproval {
                 Text(ProLimits.waitingForApproval).font(.caption).foregroundStyle(.secondary)
             } else if let failure {

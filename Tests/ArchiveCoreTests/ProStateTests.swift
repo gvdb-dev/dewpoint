@@ -83,12 +83,42 @@ private struct Offline: LocalizedError {
         pro.onFlip = { flips.append($0) }
         #expect(await pro.buy() == nil)
         #expect(pro.waitingForApproval)
+        #expect(pro.buyHeldBack)
         #expect(!pro.isPro)
         #expect(ProLimits.waitingForApproval == "Waiting for approval. Pro unlocks when it's approved.")
         // Approved later, through the store's updates.
         store.set(pro: true)
         #expect(!pro.waitingForApproval)
+        #expect(!pro.buyHeldBack)
         #expect(flips == [true])
+    }
+
+    @Test func declinedAskToBuyLetsBuyAgainLater() async throws {
+        let store = FakeEntitlements()
+        store.outcome = .success(.pending)
+        let pro = ProState(store, approvalWait: .milliseconds(50))
+        #expect(await pro.buy() == nil)
+        #expect(pro.buyHeldBack)
+        #expect(pro.waitingForApproval)
+        // Declined: nothing comes back, so after the wait Buy works again; the text stays.
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(!pro.buyHeldBack)
+        #expect(pro.waitingForApproval)
+    }
+
+    @Test func reopeningSettingsLetsBuyAgainAtOnce() async {
+        let store = FakeEntitlements()
+        store.outcome = .success(.pending)
+        let pro = ProState(store)
+        #expect(await pro.buy() == nil)
+        #expect(pro.buyHeldBack)
+        pro.allowBuyingAgain()
+        #expect(!pro.buyHeldBack)
+        #expect(pro.waitingForApproval)
+        // Approved after all.
+        store.set(pro: true)
+        #expect(!pro.waitingForApproval)
+        #expect(!pro.buyHeldBack)
     }
 
     @Test func failuresAreToldApart() async {

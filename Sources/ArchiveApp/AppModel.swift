@@ -147,10 +147,13 @@ final class AppModel {
     var overallState: OverallState {
         guard settings.setupDone else { return .notSetUp }
         let active = activeDestinations
-        let hasProblems = active.contains { d in
+        let locked = checkedDestinations.filter { !isActive($0) }
+        func hasProblems(_ d: Destination) -> Bool {
             (activeProblemCounts[d.id] ?? 0) > 0 || reports[d.id]?.checksumsError != nil
         }
-        return StatusWords.overall(active.map(displayStatus(for:)), hasProblems: hasProblems)
+        return StatusWords.overall(active.map(displayStatus(for:)), hasProblems: active.contains(where: hasProblems),
+                                   locked: locked.map(displayStatus(for:)),
+                                   lockedHasProblems: locked.contains(where: hasProblems))
     }
 
     // MARK: Runs
@@ -246,12 +249,13 @@ final class AppModel {
         await notifyAttention()
     }
 
-    /// Counts the problems that weigh on the menu bar icon: those from sources still copied.
+    /// Counts the problems that weigh on the menu bar icon: those from sources still copied,
+    /// at every destination (one only checked without Pro too).
     private func refreshActiveProblems() async {
         guard let ledger else { return }
         let scopes = Set(settings.activeScopes(isPro: isPro))
         var counts: [DestinationID: Int] = [:]
-        for destination in activeDestinations {
+        for destination in checkedDestinations {
             let id = destination.id
             let byScope = await Task.detached { (try? ledger.problemCountsByScope(for: id)) ?? [:] }.value
             counts[id] = byScope.filter { scopes.contains($0.key) }.values.reduce(0, +)
@@ -410,7 +414,7 @@ final class AppModel {
     /// A notification for each attention text not notified before (see `AttentionNotices`).
     private func notifyAttention() async {
         var shown: [DestinationID: ArchiveStatus?] = [:]
-        for destination in activeDestinations { shown[destination.id] = displayStatus(for: destination) }
+        for destination in checkedDestinations { shown[destination.id] = displayStatus(for: destination) }
         let texts = notices.update(shown, destinations: Set(settings.destinations.map(\.id)))
         for text in texts {
             await notify(text, title: "DewPoint needs attention")

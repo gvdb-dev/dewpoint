@@ -136,6 +136,24 @@ import Testing
         #expect(StatusWords.overall([.caughtUp(lastCopy: nil)], hasProblems: false) == .caughtUp)
     }
 
+    @Test func lockedDestinationAddsOnlyAttention() {
+        let caughtUp: [ArchiveStatus?] = [.caughtUp(lastCopy: nil)]
+        let waiting: [ArchiveStatus?] = [.waiting(lastSeen: nil)]
+        // Its problems or its own attention show.
+        #expect(StatusWords.overall(caughtUp, hasProblems: false, locked: [.caughtUp(lastCopy: nil)],
+                                    lockedHasProblems: true) == .needsAttention)
+        #expect(StatusWords.overall(caughtUp, hasProblems: false, locked: [.needsAttention("Choose the folder on B again")],
+                                    lockedHasProblems: false) == .needsAttention)
+        // Anything else changes nothing: its "caught up" never makes the whole caught up,
+        // and its checking or being away never holds the whole back.
+        #expect(StatusWords.overall(waiting, hasProblems: false, locked: [.caughtUp(lastCopy: nil)],
+                                    lockedHasProblems: false) == .waiting)
+        #expect(StatusWords.overall(caughtUp, hasProblems: false, locked: [.checking, .waiting(lastSeen: nil), nil],
+                                    lockedHasProblems: false) == .caughtUp)
+        #expect(StatusWords.overall([], hasProblems: false, locked: [.needsAttention("x")],
+                                    lockedHasProblems: true) == .notSetUp)
+    }
+
     @Test func waitingWhenNonePresentOrNotYetRun() {
         #expect(StatusWords.overall([.waiting(lastSeen: nil)], hasProblems: false) == .waiting)
         #expect(StatusWords.overall([nil], hasProblems: false) == .waiting)

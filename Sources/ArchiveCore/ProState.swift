@@ -12,11 +12,17 @@ public final class ProState {
     public private(set) var price: String?
     /// Ask to Buy: bought, but not approved yet. Cleared when Pro is unlocked or locked.
     public private(set) var waitingForApproval = false
+    /// Buy is held back while an Ask to Buy waits, but only for `approvalWait` or until
+    /// Settings opens again: a declined request sends nothing back.
+    public private(set) var buyHeldBack = false
+    @ObservationIgnored private let approvalWait: Duration
+    @ObservationIgnored private var holdBack: Task<Void, Never>?
     @ObservationIgnored public var onFlip: (@MainActor (Bool) -> Void)?
     @ObservationIgnored private let entitlements: any Entitlements
 
-    public init(_ entitlements: any Entitlements) {
+    public init(_ entitlements: any Entitlements, approvalWait: Duration = .seconds(600)) {
         self.entitlements = entitlements
+        self.approvalWait = approvalWait
         isPro = entitlements.isPro
         price = entitlements.price
         entitlements.observeChanges { [weak self] in self?.update() }
@@ -33,7 +39,15 @@ public final class ProState {
         guard now != isPro else { return }
         isPro = now
         waitingForApproval = false
+        allowBuyingAgain()
         onFlip?(now)
+    }
+
+    /// Lets Buy be clicked again while an Ask to Buy still waits (it may have been declined).
+    public func allowBuyingAgain() {
+        holdBack?.cancel()
+        holdBack = nil
+        buyHeldBack = false
     }
 
     /// Buys Pro; the text to show if it didn't simply work or was cancelled.
@@ -44,6 +58,14 @@ public final class ProState {
                 return nil
             case .pending:
                 waitingForApproval = true
+                buyHeldBack = true
+                holdBack?.cancel()
+                let wait = approvalWait
+                holdBack = Task { [weak self] in
+                    try? await Task.sleep(for: wait)
+                    guard !Task.isCancelled else { return }
+                    self?.buyHeldBack = false
+                }
                 return nil
             case .unverified:
                 return ProLimits.purchaseUnverified

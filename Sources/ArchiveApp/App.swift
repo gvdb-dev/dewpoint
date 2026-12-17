@@ -4,7 +4,7 @@ import SwiftUI
 
 @main
 struct DewPointApp: App {
-    @State private var model = AppModel()
+    @State private var model = AppModel(entitlements: DebugEntitlements.current)
 
     var body: some Scene {
         MenuBarExtra {
@@ -61,3 +61,20 @@ struct MenuBarLabel: View {
         }
     }
 }
+
+/// Debug builds only: `defaults write app.gvdb.DewPoint debugPro -bool YES` unlocks Pro for testing.
+/// Release builds always start free until the Pro purchase arrives.
+enum DebugEntitlements {
+    static var current: any Entitlements {
+        #if DEBUG
+        if UserDefaults.standard.bool(forKey: "debugPro") { return DebugPro() }
+        #endif
+        return FreeEntitlements()
+    }
+}
+
+#if DEBUG
+private struct DebugPro: Entitlements {
+    var isPro: Bool { true }
+}
+#endif

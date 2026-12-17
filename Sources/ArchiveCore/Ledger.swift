@@ -61,6 +61,8 @@ public final class Ledger: @unchecked Sendable {
                     item_id TEXT NOT NULL, kind TEXT NOT NULL, path TEXT NOT NULL,
                     PRIMARY KEY(item_id, kind));
                 CREATE INDEX IF NOT EXISTS paths_path ON paths(path);
+                CREATE UNIQUE INDEX IF NOT EXISTS paths_unique ON paths(path COLLATE NOCASE);
+                CREATE INDEX IF NOT EXISTS items_pending ON items(removed_at, date);
                 """)
         } catch {
             sqlite3_close(handle)
@@ -79,16 +81,20 @@ public final class Ledger: @unchecked Sendable {
         try queue.sync {
             try exec("BEGIN IMMEDIATE")
             do {
+                let upsert = try prepare("""
+                    INSERT INTO items(id, kind, name, grp, date, size, fingerprint, last_seen, removed_at)
+                    VALUES(?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                    ON CONFLICT(id, kind) DO UPDATE SET name = excluded.name, grp = excluded.grp,
+                        date = excluded.date, size = excluded.size, fingerprint = excluded.fingerprint,
+                        last_seen = excluded.last_seen, removed_at = NULL
+                    """, [])
+                defer { sqlite3_finalize(upsert) }
                 for item in items {
-                    try run("""
-                        INSERT INTO items(id, kind, name, grp, date, size, fingerprint, last_seen, removed_at)
-                        VALUES(?, ?, ?, ?, ?, ?, ?, ?, NULL)
-                        ON CONFLICT(id, kind) DO UPDATE SET name = excluded.name, grp = excluded.grp,
-                            date = excluded.date, size = excluded.size, fingerprint = excluded.fingerprint,
-                            last_seen = excluded.last_seen, removed_at = NULL
-                        """, [.text(item.id), .text(item.kind.rawValue), .text(item.name),
-                              item.group.map(Bind.text) ?? .null, .real(item.date.timeIntervalSince1970),
-                              .int(item.size), .text(item.fingerprint), .real(date.timeIntervalSince1970)])
+                    try bind(upsert, [.text(item.id), .text(item.kind.rawValue), .text(item.name),
+                                      item.group.map(Bind.text) ?? .null, .real(item.date.timeIntervalSince1970),
+                                      .int(item.size), .text(item.fingerprint), .real(date.timeIntervalSince1970)])
+                    guard sqlite3_step(upsert) == SQLITE_DONE else { throw failure() }
+                    sqlite3_reset(upsert)
                 }
                 for kind in kinds {
                     try run("""
@@ -153,17 +159,21 @@ public final class Ledger: @unchecked Sendable {
     public func takenPaths(inDirectory directory: String) throws -> Set<String> {
         try queue.sync {
             let prefix = directory.isEmpty ? "" : directory + "/"
-            let all = try query("SELECT path FROM paths WHERE substr(path, 1, ?) = ?",
-                                [.int(Int64(prefix.count)), .text(prefix)]) { $0.text(0) }
-            return Set(all.filter { !$0.dropFirst(prefix.count).contains("/") })
+            let all = try query("SELECT path FROM paths WHERE path >= ? AND path < ?",
+                                [.text(prefix), .text(prefix + "\u{10FFFF}")]) { $0.text(0) }
+            // Count UTF-8 bytes, never Characters: the stored text is compared byte for byte.
+            let skip = prefix.utf8.count
+            return Set(all.filter { !$0.utf8.dropFirst(skip).contains(UInt8(ascii: "/")) })
         }
     }
 
+    /// An item's path is permanent: the first assignment is kept. Throws if another item
+    /// already holds the path (compared case-insensitively, as the NAS may be).
     public func assignPath(_ path: String, to itemID: String, kind: ItemKind) throws {
         try queue.sync {
             try run("""
                 INSERT INTO paths(item_id, kind, path) VALUES(?, ?, ?)
-                ON CONFLICT(item_id, kind) DO UPDATE SET path = excluded.path
+                ON CONFLICT(item_id, kind) DO NOTHING
                 """, [.text(itemID), .text(kind.rawValue), .text(path)])
         }
     }
@@ -243,6 +253,11 @@ public final class Ledger: @unchecked Sendable {
     private func prepare(_ sql: String, _ binds: [Bind]) throws -> OpaquePointer {
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { throw failure() }
+        do { try bind(stmt, binds) } catch { sqlite3_finalize(stmt); throw error }
+        return stmt
+    }
+
+    private func bind(_ stmt: OpaquePointer, _ binds: [Bind]) throws {
         for (index, bind) in binds.enumerated() {
             let i = Int32(index + 1)
             let rc: Int32
@@ -252,9 +267,8 @@ public final class Ledger: @unchecked Sendable {
             case .real(let d): rc = sqlite3_bind_double(stmt, i, d)
             case .null: rc = sqlite3_bind_null(stmt, i)
             }
-            guard rc == SQLITE_OK else { sqlite3_finalize(stmt); throw failure() }
+            guard rc == SQLITE_OK else { throw failure() }
         }
-        return stmt
     }
 
     private func run(_ sql: String, _ binds: [Bind]) throws {

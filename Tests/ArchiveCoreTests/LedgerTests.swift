@@ -67,7 +67,7 @@ import Testing
         let ledger = try memory()
         let d = item("d", kind: .driveFile, name: "d.pdf")
         try ledger.recordScan([d], kinds: [.driveFile], at: t0)
-        try ledger.recordScan([item("p")], kinds: [.photo], at: t0)
+        try ledger.recordScan([item("p")], kinds: [.photo], at: t0.addingTimeInterval(60))
         let stats = try ledger.stats(for: "A")
         #expect(stats.removedAtSource == 0)
         #expect(stats.pending == 2)
@@ -86,6 +86,29 @@ import Testing
         try ledger.assignPath("Photos/2023/11/sub/d.jpg", to: "d", kind: .photo)
         #expect(try ledger.takenPaths(inDirectory: "Photos/2023/11")
                 == ["Photos/2023/11/a.jpg", "Photos/2023/11/b.jpg"])
+    }
+
+    @Test func takenPathsHandlesDecomposedAccentsAndEmoji() throws {
+        let ledger = try memory()
+        let nfd = "Folders/Cafe\u{301} \u{1F600}"
+        try ledger.assignPath("\(nfd)/a.jpg", to: "a", kind: .folderFile)
+        try ledger.assignPath("\(nfd)/sub/b.jpg", to: "b", kind: .folderFile)
+        #expect(try ledger.takenPaths(inDirectory: nfd) == ["\(nfd)/a.jpg"])
+    }
+
+    @Test func assignedPathNeverChanges() throws {
+        let ledger = try memory()
+        try ledger.assignPath("Photos/a.jpg", to: "a", kind: .photo)
+        try ledger.assignPath("Photos/other.jpg", to: "a", kind: .photo)
+        #expect(try ledger.assignedPath(for: "a", kind: .photo) == "Photos/a.jpg")
+    }
+
+    @Test func pathHeldByAnotherItemThrows() throws {
+        let ledger = try memory()
+        try ledger.assignPath("Photos/a.jpg", to: "a", kind: .photo)
+        #expect(throws: LedgerError.self) { try ledger.assignPath("Photos/a.jpg", to: "b", kind: .photo) }
+        #expect(throws: LedgerError.self) { try ledger.assignPath("photos/A.JPG", to: "b", kind: .photo) }
+        #expect(try ledger.assignedPath(for: "b", kind: .photo) == nil)
     }
 
     @Test func twoDestinationsTrackedApart() throws {

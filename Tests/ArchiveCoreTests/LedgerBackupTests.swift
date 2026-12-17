@@ -59,11 +59,37 @@ import Testing
         defer { try? FileManager.default.removeItem(at: directory) }
         let ledger = try Ledger(url: URL(fileURLWithPath: ":memory:"))
         try ledger.recordScan([item("a")], scope: "photos", at: t0)
-        for hour in 0..<5 {
-            try LedgerBackups.backUp(ledger, into: directory, at: t0.addingTimeInterval(Double(hour) * 3600))
+        for day in 0..<5 {
+            try LedgerBackups.backUp(ledger, into: directory, at: t0.addingTimeInterval(Double(day) * 86_400))
         }
-        #expect(try files(in: directory) == ["ledger-2026-12-17-110000.sqlite", "ledger-2026-12-17-120000.sqlite",
-                                             "ledger-2026-12-17-130000.sqlite"])
+        #expect(try files(in: directory) == ["ledger-2026-12-19-090000.sqlite", "ledger-2026-12-20-090000.sqlite",
+                                             "ledger-2026-12-21-090000.sqlite"])
+    }
+
+    @Test func atMostOnceADay() throws {
+        let directory = try tempDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let ledger = try Ledger(url: URL(fileURLWithPath: ":memory:"))
+        // Hourly caught-up runs for three days: one backup a day.
+        var made: [URL] = []
+        for hour in 0..<72 {
+            if let url = try LedgerBackups.backUpIfDue(ledger, into: directory, at: t0.addingTimeInterval(Double(hour) * 3600)) {
+                made.append(url)
+            }
+        }
+        #expect(made.map(\.lastPathComponent) == ["ledger-2026-12-17-090000.sqlite", "ledger-2026-12-18-100000.sqlite",
+                                                  "ledger-2026-12-19-110000.sqlite"])
+        #expect(try files(in: directory) == made.map(\.lastPathComponent))
+    }
+
+    @Test func dueWhenTheNewestIsOverADayOld() {
+        let newest = "ledger-2026-12-16-090000.sqlite"
+        #expect(LedgerBackups.isDue([], at: t0))
+        #expect(LedgerBackups.isDue(["notes.txt"], at: t0))
+        #expect(!LedgerBackups.isDue(["ledger-2026-12-15-090000.sqlite", newest], at: t0))
+        #expect(LedgerBackups.isDue([newest], at: t0.addingTimeInterval(1)))
+        // A newest backup from the future (the clock was put back) is not trusted to be recent.
+        #expect(LedgerBackups.isDue(["ledger-2027-01-01-090000.sqlite"], at: t0))
     }
 
     @Test func twoBackupsInOneSecondKeepTheLater() throws {

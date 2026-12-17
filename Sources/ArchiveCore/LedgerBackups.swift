@@ -1,9 +1,11 @@
 import Foundation
 
 /// Copies of the ledger kept on the Mac, so a damaged ledger does not mean copying
-/// everything again. One is made after each run that ends caught up; the newest three are kept.
+/// everything again. One is made after a run that ends caught up, at most once a day; the
+/// newest three are kept.
 public enum LedgerBackups {
     public static let keep = 3
+    public static let interval: TimeInterval = 86_400
     private static let prefix = "ledger-"
     private static let suffix = ".sqlite"
     private static let tempPrefix = ".ledger-tmp-"
@@ -25,6 +27,31 @@ public enum LedgerBackups {
     public static func toRemove(_ names: [String], keep: Int = keep) -> [String] {
         let backups = names.filter(isBackupName).sorted(by: >)
         return Array(backups.dropFirst(keep))
+    }
+
+    /// True if no backup among `names` was made in the `interval` before `date`. A newest
+    /// backup dated after `date` (the clock was put back) doesn't count as recent.
+    public static func isDue(_ names: [String], at date: Date) -> Bool {
+        guard let newest = names.filter(isBackupName).max(), let made = self.date(of: newest),
+              made <= date else { return true }
+        return date.timeIntervalSince(made) > interval
+    }
+
+    /// `backUp`, if one is due (see `isDue`); nil if not.
+    @discardableResult
+    public static func backUpIfDue(_ ledger: Ledger, into directory: URL, at date: Date) throws -> URL? {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        guard isDue(names, at: date) else { return nil }
+        return try backUp(ledger, into: directory, at: date)
+    }
+
+    private static func date(of name: String) -> Date? {
+        let digits = name.dropFirst(prefix.count).dropLast(suffix.count).filter(\.isNumber).map { Int(String($0)) ?? 0 }
+        guard digits.count == 14 else { return nil }
+        func number(_ range: Range<Int>) -> Int { digits[range].reduce(0) { $0 * 10 + $1 } }
+        let parts = DateComponents(year: number(0..<4), month: number(4..<6), day: number(6..<8),
+                                   hour: number(8..<10), minute: number(10..<12), second: number(12..<14))
+        return utcCalendar.date(from: parts)
     }
 
     /// Writes a consistent copy of the ledger into `directory` and checks it opens and passes

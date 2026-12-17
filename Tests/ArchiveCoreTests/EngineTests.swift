@@ -260,6 +260,28 @@ private struct Rig {
         #expect(rig.source.exported.get() == ["a", "b", "c"])
     }
 
+    @Test func missingSourceFolderNeedsAttention() async throws {
+        let folder = FakeSource(kinds: [.folderFile], folderName: "Scans", scope: "folder:Scans")
+        folder.scanError.set(SourceError.gone("/Users/guy/Scans"))
+        let drive = FakeSource(kinds: [.driveFile], scope: "drive")
+        drive.scanError.set(SourceError.gone("/Users/guy/Library/Mobile Documents/com~apple~CloudDocs"))
+        let rig = try Rig(items: threeItems(), sources: [folder, drive])
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .needsAttention("Scans can't be found. Was it moved or renamed?"))
+        // The other source still copies.
+        #expect(rig.source.exported.get() == ["a", "b", "c"])
+
+        // Found again: the next scan clears it, and the other missing source shows.
+        folder.scanError.set(nil)
+        await rig.engine.scanAll()
+        #expect(await rig.status() == .needsAttention("iCloud Drive can't be found. Was it moved or renamed?"))
+        drive.scanError.set(nil)
+        await rig.engine.scanAll()
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
+    }
+
     @Test func failedScanDoesNotMarkItemsRemoved() async throws {
         let drive = FakeSource(kinds: [.driveFile], scope: "drive",
                                items: [item("d", daysOld: 5, kind: .driveFile, scope: "drive")])

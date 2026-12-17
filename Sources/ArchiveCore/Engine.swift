@@ -159,6 +159,9 @@ public actor Engine {
                 sourceProblems[index] = nil
             } catch SourceError.accessDenied {
                 sourceProblems[index] = Self.accessMessage(for: source)
+            } catch SourceError.gone {
+                // The source's folder isn't there: say so, rather than quietly copying nothing new.
+                sourceProblems[index] = "\(StatusWords.scopeName(source.scope)) can't be found. Was it moved or renamed?"
             } catch {
                 // Keep what the ledger already knows; the next scan tries again.
             }

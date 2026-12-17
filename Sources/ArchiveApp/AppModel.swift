@@ -265,19 +265,22 @@ final class AppModel {
                 await notify(Reminders.caughtUp(destinationName: destination.name).text)
             }
         }
+        // At most once a day (see LedgerBackups.isDue).
         if anyCaughtUp { await backUpLedger(ledger) }
     }
 
     private func backUpLedger(_ ledger: Ledger) async {
         let outcome = await Task.detached { () -> String in
             do {
-                let url = try LedgerBackups.backUp(ledger, into: AppFiles.ledgerBackups, at: Date())
+                guard let url = try LedgerBackups.backUpIfDue(ledger, into: AppFiles.ledgerBackups, at: Date()) else {
+                    return ""
+                }
                 return "Ledger backed up to \(url.lastPathComponent)"
             } catch {
                 return "Couldn't back up the ledger: \(error)"
             }
         }.value
-        log.write(outcome)
+        if !outcome.isEmpty { log.write(outcome) }
     }
 
     // MARK: Presence, schedule and reminders

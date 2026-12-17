@@ -395,6 +395,16 @@ public final class Ledger: @unchecked Sendable {
         }
     }
 
+    /// Where the item's copy at this destination is, if it has one there (of any version).
+    public func copiedPath(for itemID: String, kind: ItemKind, destination: DestinationID) throws -> String? {
+        try queue.sync {
+            try query("""
+                SELECT path FROM copies
+                WHERE item_id = ? AND kind = ? AND destination = ? AND sha256 != '' AND path != ''
+                """, [.text(itemID), .text(kind.rawValue), .text(destination)]) { $0.text(0) }.first
+        }
+    }
+
     /// Assigned paths whose parent directory is exactly `directory`.
     public func takenPaths(inDirectory directory: String) throws -> Set<String> {
         try queue.sync {

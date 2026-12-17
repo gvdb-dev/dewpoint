@@ -15,6 +15,16 @@ import Testing
         #expect(words(.caughtUp(lastCopy: ago(60))) == "Caught up. Safe to switch off.")
     }
 
+    @Test func copiedAllBut() {
+        #expect(words(.copiedAllBut(failed: 3, lastCopy: ago(60))) == "Copied all but 3. See Problems.")
+        #expect(words(.copiedAllBut(failed: 1_240, lastCopy: nil)) == "Copied all but 1,240. See Problems.")
+        // Not caught up: the icon shows attention even with every problem dismissed.
+        #expect(StatusWords.overall([.copiedAllBut(failed: 1, lastCopy: nil)], hasProblems: false) == .needsAttention)
+        #expect(StatusWords.overall([.caughtUp(lastCopy: nil), .copiedAllBut(failed: 1, lastCopy: nil)],
+                                    hasProblems: false) == .needsAttention)
+        #expect(DisplayRules.presence(from: .copiedAllBut(failed: 1, lastCopy: nil)) == .present)
+    }
+
     @Test func checking() {
         #expect(words(.checking) == "Checking for new files\u{2026}")
         #expect(!words(.checking).contains("..."))

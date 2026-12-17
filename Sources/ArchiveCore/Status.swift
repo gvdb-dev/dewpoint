@@ -5,6 +5,10 @@ public enum ArchiveStatus: Equatable, Sendable {
     /// Only once everything is copied and the destination's lists (`SHA256SUMS`, albums)
     /// are written: it is then safe to switch the destination off.
     case caughtUp(lastCopy: Date?)
+    /// Everything was tried and only items that failed in this run (each listed as a
+    /// problem) are left. The lists and checksums are written and copies checked, as when
+    /// caught up, but it is not caught up: not safe to switch off, and shown as attention.
+    case copiedAllBut(failed: Int, lastCopy: Date?)
     /// Scanning the sources for new files, or (in a full run) checking every copy is still
     /// at the destination. Not yet known to be caught up.
     case checking

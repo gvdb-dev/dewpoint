@@ -23,6 +23,8 @@ public enum StatusWords {
         switch status {
         case .caughtUp:
             return caughtUp
+        case let .copiedAllBut(failed, _):
+            return "Copied all but \(ScopeCount.grouped(failed)). See Problems."
         case .checking:
             return checking
         case let .copying(remaining, eta, soFar):
@@ -107,7 +109,7 @@ public enum StatusWords {
         var anyCopying = false
         for status in statuses {
             switch status {
-            case .needsAttention: return .needsAttention
+            case .needsAttention, .copiedAllBut: return .needsAttention
             case .copying, .checking: anyCopying = true; allCaughtUpOrAway = false
             case .caughtUp: anyCaughtUp = true
             case .waiting: break

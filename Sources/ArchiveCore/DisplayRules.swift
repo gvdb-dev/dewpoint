@@ -65,7 +65,7 @@ public enum DisplayRules {
     public static func presence(from status: ArchiveStatus?) -> Presence? {
         switch status {
         case .waiting: return .away
-        case .copying, .caughtUp, .pausedLowDisk: return .present
+        case .copying, .caughtUp, .copiedAllBut, .pausedLowDisk: return .present
         case .checking, .needsAttention, nil: return nil
         }
     }

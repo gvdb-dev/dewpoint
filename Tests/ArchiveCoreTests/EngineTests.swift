@@ -248,10 +248,7 @@ private struct Rig {
                 == ["Changed at the source while it was being copied."])
         #expect(!rig.exists(path(threeItems()[0])))
         #expect(rig.source.released.get().contains("b"))
-        guard case .copying(remaining: 1, _, _) = await rig.status() else {
-            Issue.record("expected copying with 1 remaining, got \(String(describing: await rig.status()))")
-            return
-        }
+        #expect(await rig.status() == .copiedAllBut(failed: 1, lastCopy: t0))
 
         rig.source.shortWrites.set([])
         await rig.engine.runOnce(full: false)
@@ -541,10 +538,7 @@ private struct Rig {
         #expect(rig.source.exported.get() == ["a", "b", "c"])
         #expect(try rig.ledger.pending(for: rig.destination.id, limit: 10).map(\.id) == ["b"])
         #expect(rig.source.released.get().contains("b"))
-        guard case .copying(remaining: 1, _, _) = await rig.status() else {
-            Issue.record("expected copying with 1 remaining, got \(String(describing: await rig.status()))")
-            return
-        }
+        #expect(await rig.status() == .copiedAllBut(failed: 1, lastCopy: t0))
     }
 
     @Test func repeatedFailuresNeedAttention() async throws {
@@ -585,6 +579,7 @@ private struct Rig {
         let reasons = try rig.ledger.problems(for: rig.destination.id).map(\.reason)
         #expect(reasons.count == 5)
         #expect(reasons.allSatisfy { $0.hasPrefix("Couldn't read it from Photos: ") })
+        #expect(await rig.status() == .copiedAllBut(failed: 5, lastCopy: t0))
     }
 
     @Test func timedOutCopiesNeedAttention() async throws {
@@ -638,7 +633,7 @@ private struct Rig {
         #expect(rig.source.exported.get() == ["a", "b", "b", "c"])
         #expect(try rig.ledger.pending(for: rig.destination.id, limit: 10).map(\.id) == ["b"])
         #expect(!rig.exists(path(threeItems()[0])))
-        #expect(await rig.status() == .copying(remaining: 1, eta: nil))
+        #expect(await rig.status() == .copiedAllBut(failed: 1, lastCopy: t0))
     }
 
     @Test func repeatedVerifyFailuresNeedAttention() async throws {
@@ -972,6 +967,28 @@ private struct Rig {
 
     @Test func albumListsWaitUntilCaughtUp() async throws {
         let photos = FakeAlbumSource(items: albumItems(), lists: ["Trip": ["a", "b"]])
+        let rig = try Rig(items: [], sources: [photos])
+        defer { rig.cleanUp() }
+        // Copying stops for low disk after "a": more is still to be copied.
+        let disk = rig.disk
+        photos.inner.beforeExport.set { item in
+            if item.id == "a" { disk.free.set(19 * gb) }
+        }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(rig.exists(path(item("a", daysOld: 1))))
+        #expect(await rig.status() == .pausedLowDisk(free: 19 * gb))
+        #expect(!rig.exists("Albums"))
+
+        // Once "b" is copied too, the run is caught up and the list is written.
+        photos.inner.beforeExport.set(nil)
+        rig.disk.free.set(100 * gb)
+        await rig.engine.runOnce(full: false)
+        #expect(rig.exists("Albums/Trip.txt"))
+    }
+
+    @Test func albumListsWrittenWhenOnlyFailedItemsRemain() async throws {
+        let photos = FakeAlbumSource(items: albumItems(), lists: ["Trip": ["a", "b"]])
         photos.inner.beforeExport.set { item in
             if item.id == "b" { throw SourceError.gone(item.id) }
         }
@@ -979,14 +996,9 @@ private struct Rig {
         defer { rig.cleanUp() }
         await rig.engine.scanAll()
         await rig.engine.runOnce(full: false)
-        #expect(rig.exists(path(item("a", daysOld: 1))))
-        #expect(await rig.status() == .copying(remaining: 1, eta: nil))
-        #expect(!rig.exists("Albums"))
-
-        // Once "b" is copied too, the run is caught up and the list is written.
-        photos.inner.beforeExport.set(nil)
-        await rig.engine.runOnce(full: false)
-        #expect(rig.exists("Albums/Trip.txt"))
+        #expect(await rig.status() == .copiedAllBut(failed: 1, lastCopy: t0))
+        let list = try String(contentsOf: rig.root.appendingPathComponent("Albums/Trip.txt"), encoding: .utf8)
+        #expect(list == path(item("a", daysOld: 1)) + "\n")
     }
 
     // MARK: Nothing missed
@@ -1154,6 +1166,22 @@ private struct Rig {
     }
 
     @Test func noAuditUntilCaughtUp() async throws {
+        // No audit while copying is still making progress: here it is paused for low disk
+        // with a new item still to copy.
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        rig.clock.set(t0.addingTimeInterval(31 * 86_400))
+        rig.source.items.update { $0.append(item("d", daysOld: 0)) }
+        rig.disk.free.set(19 * gb)
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .pausedLowDisk(free: 19 * gb))
+        #expect(await rig.engine.reports[rig.destination.id]?.auditDue == 3)
+    }
+
+    @Test func auditRunsWhenOnlyFailedItemsRemain() async throws {
         let rig = try Rig(items: threeItems())
         defer { rig.cleanUp() }
         rig.source.beforeExport.set { item in
@@ -1163,8 +1191,8 @@ private struct Rig {
         await rig.engine.runOnce(full: false)
         rig.clock.set(t0.addingTimeInterval(31 * 86_400))
         await rig.engine.runOnce(full: false)
-        #expect(await rig.status() == .copying(remaining: 1, eta: nil))
-        #expect(await rig.engine.reports[rig.destination.id]?.auditDue == 2)
+        #expect(await rig.status() == .copiedAllBut(failed: 1, lastCopy: t0))
+        #expect(await rig.engine.reports[rig.destination.id]?.auditDue == 0)
     }
 
     @Test func unreadableCopyIsAProblemAfterTheAudit() async throws {
@@ -1275,11 +1303,47 @@ private struct Rig {
     @Test func sumsWaitUntilCaughtUp() async throws {
         let rig = try Rig(items: threeItems())
         defer { rig.cleanUp() }
+        let disk = rig.disk
+        rig.source.beforeExport.set { item in
+            if item.id == "a" { disk.free.set(19 * gb) }
+        }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .pausedLowDisk(free: 19 * gb))
+        #expect(!rig.exists("SHA256SUMS"))
+    }
+
+    @Test func checksumsWrittenWhenOnlyFailedItemsRemain() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
         rig.source.beforeExport.set { item in
             if item.id == "b" { throw SourceError.gone(item.id) }
         }
         await rig.engine.scanAll()
         await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .copiedAllBut(failed: 1, lastCopy: t0))
+        let sums = try String(contentsOf: rig.root.appendingPathComponent("SHA256SUMS"), encoding: .utf8)
+        let paths = sums.split(separator: "\n").map { String($0.split(separator: " ").last ?? "") }
+        #expect(paths == [item("a", daysOld: 1), item("c", daysOld: 3)].map(path).sorted())
+    }
+
+    @Test func notCopiedAllButWhileUntriedItemsRemain() async throws {
+        // A source that can't be read leaves its items untried: not "all but".
+        let drive = FakeSource(kinds: [.driveFile], scope: "drive",
+                               items: [item("d1", daysOld: 4, kind: .driveFile, scope: "drive")])
+        let rig = try Rig(items: threeItems(), sources: [drive])
+        defer { rig.cleanUp() }
+        rig.source.beforeExport.set { item in
+            if item.id == "b" { throw SourceError.gone(item.id) }
+        }
+        await rig.engine.scanAll()
+        drive.scanError.set(CocoaError(.fileReadUnknown))
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        guard case .needsAttention = await rig.status() else {
+            Issue.record("expected the source's attention, got \(String(describing: await rig.status()))")
+            return
+        }
         #expect(!rig.exists("SHA256SUMS"))
     }
 

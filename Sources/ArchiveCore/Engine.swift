@@ -411,8 +411,8 @@ public actor Engine {
     private func runAndPublish(_ destination: Destination, full: Bool,
                                albums: inout [(file: String, ids: [String])]?) async -> ArchiveStatus {
         let status = await run(destination, full: full)
-        if case .caughtUp = status {
-            // Caught up is published only once the lists are written (in `finish`).
+        if Self.isFinished(status) {
+            // Caught up (or all but failed items) is published only once the lists are written (in `finish`).
             // Lists are written only then, so they change when albums do, not with
             // every run of a long copy. A stopped run publishes nothing more.
             if !halted {
@@ -464,8 +464,17 @@ public actor Engine {
 
     // MARK: Once caught up
 
-    /// For a destination whose run ended with nothing left to copy: writes the album lists
-    /// and `SHA256SUMS`, and only then publishes `caughtUp`. Then checks the copies that are
+    /// Whether a run ended with nothing left to try: caught up, or only failed items left.
+    private static func isFinished(_ status: ArchiveStatus) -> Bool {
+        switch status {
+        case .caughtUp, .copiedAllBut: return true
+        default: return false
+        }
+    }
+
+    /// For a destination whose run ended with nothing left to copy (or only items that
+    /// failed in it): writes the album lists and `SHA256SUMS`, and only then publishes
+    /// `caughtUp` (or `copiedAllBut`). Then checks the copies that are
     /// due, for at most `auditSlice` (reading only, so it runs under caught up). Copies found
     /// bad are copied again straight away, and the lists written again before caught up is
     /// published again.
@@ -505,7 +514,7 @@ public actor Engine {
         }
         if !bad.isEmpty, !halted {
             let status = await run(destination, full: false)
-            if case .caughtUp = status {
+            if Self.isFinished(status) {
                 if !halted { _ = await publishAfterLists(status, albums, destination, writer) }
             } else {
                 publish(status, for: destination.id)
@@ -575,8 +584,9 @@ public actor Engine {
         return files
     }
 
-    /// Writes `Albums/<album>.txt` at a destination that is present and caught up: the archive paths of
-    /// the album's items that have one, sorted, one per line. An album with none yet is
+    /// Writes `Albums/<album>.txt` at a destination that is present and caught up (or has
+    /// only failed items left): the archive paths of the album's items copied there, sorted,
+    /// one per line. An album with none yet is
     /// left out, unless its list was written before: then it is emptied. Unchanged lists
     /// are left as they are; changed ones are replaced (see `writeAppFile`).
     /// Returns false if the destination went away.
@@ -586,7 +596,7 @@ public actor Engine {
             if stopRequested { return true }
             let relativePath = "Albums/\(album.file)"
             let paths = album.ids.compactMap { id -> String? in
-                (try? ledger.assignedPath(for: id, kind: .photo)) ?? nil
+                (try? ledger.copiedPath(for: id, kind: .photo, destination: destination)) ?? nil
             }
             if paths.isEmpty, !writer.exists(relativePath) { continue }
             let text = paths.sorted().map { $0 + "\n" }.joined()
@@ -668,6 +678,8 @@ public actor Engine {
             return true
         case let (.needsAttention(x), .needsAttention(y)):
             return x == y
+        case let (.copiedAllBut(x, _), .copiedAllBut(y, _)):
+            return x == y
         default:
             return false
         }
@@ -709,6 +721,7 @@ public actor Engine {
         }
 
         progress[destination.id] = nil
+        // Items tried in this run that failed; not tried again in it.
         var skipped: Set<ItemKey> = []
         var failuresInARow = 0
         var verifyFailures = 0
@@ -781,11 +794,24 @@ public actor Engine {
         }
 
         // A cancelled run's scans may have been cut short, so it is never caught up.
-        if scanningSources.isEmpty, !Task.isCancelled, let stats = try? ledger.stats(for: destination.id),
-           stats.pending == 0 {
-            return .caughtUp(lastCopy: (try? ledger.lastCopy(for: destination.id)) ?? nil)
+        if scanningSources.isEmpty, !Task.isCancelled, let stats = try? ledger.stats(for: destination.id) {
+            let lastCopy = (try? ledger.lastCopy(for: destination.id)) ?? nil
+            if stats.pending == 0 { return .caughtUp(lastCopy: lastCopy) }
+            // Every item still pending was tried in this run and failed: nothing more can
+            // be done now, so the lists, checksums and audit go ahead (see `finish`).
+            if !stopRequested, onlyFailedLeft(for: destination.id, skipped: skipped) {
+                return .copiedAllBut(failed: stats.pending, lastCopy: lastCopy)
+            }
         }
         return copyingStatus(for: destination.id)
+    }
+
+    /// Whether every item pending for the destination (of any source, also one that can't be
+    /// read just now) is among `skipped`, the items that failed in this run.
+    private func onlyFailedLeft(for destination: DestinationID, skipped: Set<ItemKey>) -> Bool {
+        guard !skipped.isEmpty,
+              let pending = try? ledger.pending(for: destination, limit: skipped.count + 1) else { return false }
+        return pending.count <= skipped.count && pending.allSatisfy { skipped.contains(ItemKey($0)) }
     }
 
     /// Copies one item. It stays pending unless the copy fully succeeds. A copy that reads

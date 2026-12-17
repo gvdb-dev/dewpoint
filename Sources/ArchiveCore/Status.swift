@@ -58,7 +58,7 @@ public struct ScopeCount: Equatable, Sendable {
         "\(Self.grouped(verified)) of \(Self.grouped(total)) copied and verified"
     }
 
-    static func grouped(_ n: Int) -> String {
+    public static func grouped(_ n: Int) -> String {
         let formatter = NumberFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.numberStyle = .decimal

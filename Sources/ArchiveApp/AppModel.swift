@@ -100,7 +100,9 @@ final class AppModel {
                 ledger = try Ledger(url: AppFiles.ledger)
             } catch {
                 ledger = nil
-                let message = "DewPoint couldn't open its list of copies, so it won't copy anything: \(error)"
+                let message = error as? LedgerError == .newerVersion
+                    ? LedgerError.newerVersion.localizedDescription
+                    : "DewPoint couldn't open its list of copies, so it won't copy anything: \(error)"
                 startupError = message
                 log.write(message)
             }
@@ -172,6 +174,8 @@ final class AppModel {
     }
 
     var overallState: OverallState {
+        // Nothing can be copied: the menu says why.
+        if startupError != nil { return .needsAttention }
         guard settings.setupDone else { return .notSetUp }
         let active = activeDestinations
         let hasProblems = active.contains { d in

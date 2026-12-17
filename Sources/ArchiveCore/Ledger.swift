@@ -18,8 +18,17 @@ public struct LedgerStats: Equatable, Sendable {
     }
 }
 
-public enum LedgerError: Error, Equatable {
+public enum LedgerError: Error, Equatable, LocalizedError {
     case sqlite(code: Int32, message: String)
+    /// The ledger has a schema newer than this code knows: left as it is, unopened.
+    case newerVersion
+
+    public var errorDescription: String? {
+        switch self {
+        case let .sqlite(code, message): return "SQLite error \(code): \(message)"
+        case .newerVersion: return "This ledger was made by a newer DewPoint. Update DewPoint."
+        }
+    }
 }
 
 private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
@@ -67,6 +76,9 @@ public final class Ledger: @unchecked Sendable {
         }
         db = handle
         do {
+            // Before anything is written: a newer DewPoint's ledger is never migrated down.
+            let version = try query("PRAGMA user_version", []) { $0.int(0) }.first ?? 0
+            guard version <= Self.schemaVersion else { throw LedgerError.newerVersion }
             try exec("PRAGMA journal_mode = WAL")
             try exec("PRAGMA synchronous = NORMAL")
             try exec("""

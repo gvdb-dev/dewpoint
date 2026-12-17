@@ -453,6 +453,26 @@ import Testing
         #expect(try userVersion(of: url) == Ledger.schemaVersion)
     }
 
+    @Test func refusesALedgerFromANewerVersion() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("ledger.sqlite")
+        var db: OpaquePointer?
+        #expect(sqlite3_open(url.path, &db) == SQLITE_OK)
+        #expect(sqlite3_exec(db, "CREATE TABLE future(x); PRAGMA user_version = 99;", nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(db)
+        let before = try Data(contentsOf: url)
+
+        #expect(throws: LedgerError.newerVersion) { _ = try Ledger(url: url) }
+        #expect(LedgerError.newerVersion.localizedDescription
+                == "This ledger was made by a newer DewPoint. Update DewPoint.")
+        // Nothing migrated down or written.
+        #expect(try userVersion(of: url) == 99)
+        #expect(try Data(contentsOf: url) == before)
+        #expect(!FileManager.default.fileExists(atPath: url.path + "-wal"))
+    }
+
     @Test func upgradesAVersionTwoLedger() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

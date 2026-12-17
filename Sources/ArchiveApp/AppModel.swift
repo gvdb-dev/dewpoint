@@ -78,7 +78,7 @@ final class AppModel {
         let log = ActivityLog(url: AppFiles.log)
         self.log = log
         #if DEBUG
-        let demo = DemoMode.isOn ? DemoState(now: Date()) : nil
+        let demo = DemoMode.isOn ? DemoState(now: DemoMode.now ?? Date()) : nil
         settings = demo?.settings ?? AppFiles.loadSettings(log: log)
         #else
         settings = AppFiles.loadSettings(log: log)
@@ -557,7 +557,7 @@ final class AppModel {
     func loadProblems() async {
         #if DEBUG
         if DemoMode.isOn, let id = problemsDestination {
-            problems = DemoState(now: Date()).problems[id] ?? []
+            problems = DemoState(now: DemoMode.now ?? Date()).problems[id] ?? []
             return
         }
         #endif

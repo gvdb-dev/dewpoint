@@ -24,9 +24,12 @@ screenshots in `AppStore/Screenshots` (`Scripts/make-screenshots.sh`).
    then `xcodebuild -exportArchive -archivePath build/archive/DewPoint.xcarchive -exportPath build/export -exportOptionsPlist export-appstore.plist -allowProvisioningUpdates`
    (`method` app-store-connect, `destination` upload). Check the archive's Info.plist says
    1.0 (1) and its icon is the drop before uploading.
-5. **Version 1.0:** screenshots from `AppStore/Screenshots` in order, promotional text,
+5. **Required before submitting:** repo public (`internal/docs/before-public.md` done, owner's
+   go-ahead), or remove the GitHub sentence ("The code of the free app is open on GitHub.") from
+   the description.
+6. **Version 1.0:** screenshots from `AppStore/Screenshots` in order, promotional text,
    description, keywords, review notes, build 1, the Pro purchase, manual release, submit.
-6. After approval: release, tag `v1.0` in both repositories, and set the site page to
+7. After approval: release, tag `v1.0` in both repositories, and set the site page to
    `status: available` with `appStoreUrl`.
 
 ## Answers for App Store Connect
@@ -37,11 +40,11 @@ screenshots in `AppStore/Screenshots` (`Scripts/make-screenshots.sh`).
 - **Sign-in:** none needed. No account.
 - **Network:** the app has no network entitlement (`com.apple.security.network.client` was taken
   out: it makes no network calls of its own). A NAS is reached through a volume macOS has mounted,
-  and StoreKit works without it.
+  and in-app purchases work without it.
 - **Content rights:** no third-party content.
 - **Review notes:** in `AppStore/listing.md`. The key point: no NAS is needed. Any folder works as
-  a destination, on an external disk or on the Mac itself, as long as it isn't inside iCloud
-  Drive or another folder DewPoint copies from (the app refuses that and says why). Checked in the
+  a destination, on an external disk or on the Mac itself, as long as it doesn't overlap a folder
+  already chosen to copy from (is it, holds it or sits inside it): the app refuses that and says why. Checked in the
   code: a destination is any folder picked in the open panel, kept as a security-scoped bookmark
   and proven there by writing a small probe file; only a volume missing from `/Volumes` counts
   as "away".

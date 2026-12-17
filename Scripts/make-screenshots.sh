@@ -33,8 +33,9 @@ ditto build/screenshots/DerivedData/Build/Products/Debug/DewPoint.app "$APP"
 plutil -replace CFBundleIdentifier -string app.gvdb.DewPoint.Demo "$APP/Contents/Info.plist"
 codesign --force --sign - "$APP" 2>/dev/null
 
-rm -rf "$ROOT/AppStore/Screenshots"
-"$APP/Contents/MacOS/DewPoint" -demo -demo-shots "$ROOT/AppStore/Screenshots" &
+# Drawn into a temporary folder first; AppStore/Screenshots is replaced only once all four are made.
+SHOTS="$WORK/Screenshots"
+"$APP/Contents/MacOS/DewPoint" -demo -demo-shots "$SHOTS" &
 PID=$!
 for _ in $(seq 120); do
     kill -0 "$PID" 2>/dev/null || break
@@ -46,4 +47,13 @@ if kill -0 "$PID" 2>/dev/null; then
     exit 1
 fi
 wait "$PID"
+for name in 1-every-copy-checked 2-no-password 3-waits 4-problems; do
+    if [ ! -s "$SHOTS/$name.png" ]; then
+        echo "$name.png wasn't made; AppStore/Screenshots is unchanged." >&2
+        exit 1
+    fi
+done
+rm -rf "$ROOT/AppStore/Screenshots"
+mkdir -p "$ROOT/AppStore"
+mv "$SHOTS" "$ROOT/AppStore/Screenshots"
 ls "$ROOT/AppStore/Screenshots"

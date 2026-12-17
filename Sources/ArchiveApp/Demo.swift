@@ -25,6 +25,13 @@ enum DemoMode {
         return url
     }()
 
+    /// The time demo mode is set at, so every date shown agrees with the screenshots' clock:
+    /// Thursday 17 December 2026, 09:41, in the Mac's time zone. Nil outside demo mode.
+    static let now: Date? = {
+        guard isOn else { return nil }
+        return Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 17, hour: 9, minute: 41))
+    }()
+
     /// Stops the app if any of its own files would be outside the demo's temporary folder.
     static func checkFilesAreTemporary() {
         guard let folder else { return }
@@ -51,7 +58,7 @@ struct DemoState {
     var presence: [DestinationID: Presence] = [:]
     var problems: [DestinationID: [ItemProblem]] = [:]
 
-    /// Synology copying, with one problem; a backup disk switched off for three days.
+    /// Synology copying, with one problem found at 09:12; a backup disk switched off for three days.
     init(now: Date) {
         let hour: TimeInterval = 3600
         let day: TimeInterval = 86_400
@@ -98,7 +105,7 @@ struct DemoState {
         problems = [Self.synology: [
             ItemProblem(name: "Garden plan.pdf", scope: "drive",
                         reason: "Didn't match its checksum when checked. Copying it again.",
-                        when: now - 40 * 60, itemID: "demo-garden-plan", kind: .driveFile),
+                        when: now - 29 * 60, itemID: "demo-garden-plan", kind: .driveFile),
         ]]
     }
 }

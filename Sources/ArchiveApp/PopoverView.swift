@@ -19,7 +19,7 @@ struct PopoverView: View {
                 TimelineView(.periodic(from: .now, by: 30)) { context in
                     VStack(alignment: .leading, spacing: 10) {
                         ForEach(model.settings.destinations) { destination in
-                            DestinationRow(model: model, destination: destination, now: context.date) {
+                            DestinationRow(model: model, destination: destination, now: DemoMode.now ?? context.date) {
                                 model.showProblems(for: destination.id)
                                 open("problems")
                             }

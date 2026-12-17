@@ -35,7 +35,13 @@ Keep your own copy of your iCloud photos and files on a NAS you own. Every copy 
 
 ## Keywords [100]
 
-backup,NAS,photo backup,archive,checksum,SHA256,verify,originals,external drive,network drive,export
+icloud backup,Synology,QNAP,archive,checksum,SHA256,verify,originals,external drive,export,copy
+
+95 of 100. "NAS" and "photo" are left out: words in the name are already searched. "icloud
+backup" names Apple's service only to say what the app backs up, as the description does; if
+App Review objects to the trademark, use "cloud photos" there instead. "Time Machine" is left
+out (Apple's product name). Synology and QNAP are the NAS makers people search by; the app
+works with any NAS, so naming them describes compatibility.
 
 ## Description [4000]
 
@@ -63,7 +69,7 @@ EVERYTHING, AT FULL QUALITY
 
 PLAIN FILES, NEVER DELETED
 • Photos in ordinary folders by year and month, which any computer can open, with or without DewPoint
-• DewPoint never deletes anything on the NAS. Delete a photo in iCloud and its copy stays. A file that changes keeps its earlier version beside it.
+• DewPoint never deletes anything on the NAS. Delete a photo in iCloud and its copy stays. A file that changes keeps its earlier version in a .versions folder.
 • It never changes or deletes anything in your library either
 • Your Mac doesn't need room for the whole library: files are fetched one at a time, and copying pauses if the Mac runs low on space
 
@@ -72,6 +78,10 @@ DewPoint is free for your Photos and iCloud Drive to one destination. DewPoint P
 
 PRIVATE
 No account, no tracking, no ads. Nothing leaves your Mac except to the folders you choose. The code of the free app is open on GitHub.
+
+<!-- Not part of the description: the GitHub sentence above stays only if the repo is public
+     before submitting (internal/docs/before-public.md done, owner's go-ahead); otherwise
+     remove it. See docs/submit-1.0.md step 5. -->
 
 ## What's New (1.0)
 
@@ -105,7 +115,7 @@ picks. Crash reports come through Apple and are not declared.)
 
 DewPoint is a menu bar app: after launch it has no Dock icon. On first launch the Set Up DewPoint window opens; after that, click its icon in the menu bar (a drop until it is set up, then a tick, arrows, a clock or a warning triangle) for status, and Settings… for everything else.
 
-No NAS is needed to review it. Any folder works as a destination: a folder on an external disk, or a new folder on the Mac itself (for example one made with New Folder in the window that opens). It must not be inside iCloud Drive or another folder DewPoint copies from; DewPoint says so if it is.
+No NAS is needed to review it. Any folder works as a destination: a folder on an external disk, or a new folder on the Mac itself (for example one made with New Folder in the window that opens). It must not overlap a folder already chosen to copy from (be it, hold it or sit inside it); DewPoint refuses that and says why.
 
 To try it: in Set Up, click Allow Access to Photos (the app reads the library to copy it, and never changes it), optionally click Choose iCloud Drive (iCloud Drive is already open in the window: click Choose), then Choose a Destination and pick the test folder, then Finish. Copying starts by itself; Back Up Now in the menu starts it at once. The destination fills with Photos/<year>/<month>/ folders and a SHA256SUMS file. Taking the disk away (or renaming the folder) shows "Waiting" or asks for the folder to be chosen again; nothing is deleted at the destination.
 

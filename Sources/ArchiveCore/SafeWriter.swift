@@ -141,22 +141,12 @@ public struct SafeWriter: Sendable {
         FileManager.default.fileExists(atPath: root.appendingPathComponent(relativePath).path)
     }
 
-    /// Removes temp files left behind by a crash or a dropped connection. Returns how many.
-    public func cleanupPartials() throws -> Int {
+    /// Removes DewPoint's own temp files (`.partial-<uuid>-<name>`, regular files, over an
+    /// hour old) left behind by a crash or a dropped connection. Only call it when this app
+    /// is not writing to the destination. Returns how many were removed.
+    public func cleanupPartials(wholeTree: Bool = true) throws -> Int {
         guard rootExists() else { throw WriteError.destinationGone }
-        guard let walker = FileManager.default.enumerator(
-            at: root, includingPropertiesForKeys: [.isRegularFileKey]) else { return 0 }
-        var removed = 0
-        for case let url as URL in walker where url.lastPathComponent.hasPrefix(Self.partialPrefix) {
-            guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
-            do {
-                try FileManager.default.removeItem(at: url)
-                removed += 1
-            } catch {
-                throw failure(error)
-            }
-        }
-        return removed
+        return PartialFiles.sweep(root: root, now: now(), wholeTree: wholeTree)
     }
 
     // MARK: - Placing

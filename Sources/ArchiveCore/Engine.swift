@@ -45,6 +45,8 @@ public actor Engine {
     /// Each destination's own status, before any source problem is laid over it.
     private var ownStatuses: [DestinationID: ArchiveStatus] = [:]
     public private(set) var lastSeen: [DestinationID: Date] = [:]
+    /// When each destination's whole tree was last swept for old temp files (this launch).
+    private var lastPartialSweeps: [DestinationID: Date] = [:]
     /// Attention text by source index, for sources that could not be read.
     private var sourceProblems: [Int: String] = [:]
     private var pausedForDisk = false
@@ -686,7 +688,14 @@ public actor Engine {
         let writer = makeWriter(root: root)
 
         do {
-            _ = try writer.cleanupPartials()
+            // Before any copy begins: runs are serial, so none of this app's writes is in flight.
+            // The whole tree is walked once per launch and then daily; otherwise only the root.
+            let whole = PartialFiles.sweepDue(lastSweep: lastPartialSweeps[destination.id], now: now())
+            let removed = try writer.cleanupPartials(wholeTree: whole)
+            if whole { lastPartialSweeps[destination.id] = now() }
+            if removed > 0 {
+                log?("\(destination.name): removed \(removed) old temp file\(removed == 1 ? "" : "s") left from earlier copies")
+            }
         } catch WriteError.destinationGone {
             return .waiting(lastSeen: lastSeen[destination.id])
         } catch {

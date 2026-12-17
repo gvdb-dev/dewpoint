@@ -93,6 +93,49 @@ private struct Rig {
 }
 
 @Suite struct EngineTests {
+    /// Writes a `.partial-<uuid>-<name>` file under the rig's root, last changed two hours before t0.
+    private func oldPartial(_ rig: Rig, _ dir: String = "", name: String? = nil) throws -> String {
+        let relative = dir + (name ?? ".partial-\(UUID().uuidString)-old.jpg")
+        let url = rig.root.appendingPathComponent(relative)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: url)
+        try FileManager.default.setAttributes([.modificationDate: t0.addingTimeInterval(-7200)], ofItemAtPath: url.path)
+        return relative
+    }
+
+    @Test func sweepRunsBeforeCopiesOnly() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        let before = try oldPartial(rig, "Photos/")
+        // Written by a copy during the run (after the sweep): must survive it.
+        let root = rig.root
+        let during = Locked("")
+        rig.source.beforeExport.set { item in
+            guard item.id == "a" else { return }
+            let name = "Photos/.partial-\(UUID().uuidString)-live.jpg"
+            let url = root.appendingPathComponent(name)
+            try? Data("x".utf8).write(to: url)
+            try? FileManager.default.setAttributes([.modificationDate: t0.addingTimeInterval(-7200)], ofItemAtPath: url.path)
+            during.set(name)
+        }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(!rig.exists(before))
+        #expect(rig.exists(during.get()))
+        #expect(rig.logged.get().contains { $0.contains("removed 1 old temp file") })
+    }
+
+    @Test func usersOwnPartialLookalikeIsKept() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        let mine = try oldPartial(rig, name: ".partial-foo")
+        let theirs = try oldPartial(rig, "Photos/", name: ".partial-notes.txt")
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(rig.exists(mine))
+        #expect(rig.exists(theirs))
+    }
+
     @Test func copiesNewestFirstOneAtATime() async throws {
         let rig = try Rig(items: threeItems())
         defer { rig.cleanUp() }

@@ -165,8 +165,8 @@ public enum ProbeFiles {
 }
 
 /// DewPoint's own temp files, `.partial-<uuid>-<name>`. One is left behind when the app is
-/// quit or the NAS goes away mid-copy. Those over an hour old are removed after a good
-/// probe; nothing else is.
+/// quit or the NAS goes away mid-copy. The engine removes those over an hour old at the
+/// start of a run, before any copy begins; nothing else is.
 public enum PartialFiles {
     public static let prefix = ".partial-"
     public static let leftoverAge: TimeInterval = 3600
@@ -192,7 +192,9 @@ public enum PartialFiles {
 
     /// Removes old `.partial-<uuid>-*` regular files anywhere under `root`. Symbolic links
     /// and directories are never followed or removed. Returns how many were removed.
-    public static func sweep(root: URL, now: Date, failed: (String, Int32) -> Void = { _, _ in }) -> Int {
+    /// With `wholeTree` false only `root` itself is looked at.
+    public static func sweep(root: URL, now: Date, wholeTree: Bool = true,
+                             failed: (String, Int32) -> Void = { _, _ in }) -> Int {
         var removed = 0
         var pending = [root.path]
         while let dir = pending.popLast() {
@@ -201,7 +203,7 @@ public enum PartialFiles {
                 let path = dir + "/" + name
                 var info = stat()
                 guard lstat(path, &info) == 0 else { continue }
-                if info.st_mode & S_IFMT == S_IFDIR { pending.append(path); continue }
+                if info.st_mode & S_IFMT == S_IFDIR { if wholeTree { pending.append(path) }; continue }
                 guard info.st_mode & S_IFMT == S_IFREG else { continue }
                 let modified = Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec))
                 guard isLeftover(name: name, modified: modified, now: now) else { continue }

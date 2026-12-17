@@ -14,9 +14,7 @@ import Foundation
 /// destination counts as away. The caller (the main thread, the engine) never waits longer.
 /// A check that ends present after the limit (a share mounted again slowly) is remembered
 /// and reported through `latePresent`, and the next resolve uses it at once.
-///
-/// After a good probe, `.partial-<uuid>-*` temp files over an hour old anywhere under the
-/// folder are removed too, on a thread of their own, once per launch and then once a day.
+
 final class BookmarkResolver: DestinationResolver, @unchecked Sendable {
     static let timeout: TimeInterval = 10
 
@@ -28,8 +26,6 @@ final class BookmarkResolver: DestinationResolver, @unchecked Sendable {
     private var accessing: [DestinationID: URL] = [:]
     /// Checks that timed out and later ended present: when, and the folder.
     private var lateAnswers: [DestinationID: (at: Date, url: URL)] = [:]
-    private var lastSweeps: [DestinationID: Date] = [:]
-    private var sweeping: Set<DestinationID> = []
     private let log: @Sendable (String) -> Void
     private let bookmarkRefreshed: @Sendable (DestinationID, Data) -> Void
     private let latePresent: @Sendable (DestinationID) -> Void
@@ -153,7 +149,6 @@ final class BookmarkResolver: DestinationResolver, @unchecked Sendable {
         }
         if error != 0 { return failed(error, root, d, "write the probe file") }
         removeLeftoverProbes(at: root, d)
-        sweepPartialsIfDue(at: root, d)
         return .success(root)
     }
 
@@ -172,30 +167,6 @@ final class BookmarkResolver: DestinationResolver, @unchecked Sendable {
                 log("\(d.name): couldn't remove the leftover probe file \(name): \(String(cString: strerror(errno)))")
             }
         }
-    }
-
-    /// Removes our own old `.partial-*` temp files, in the background, if one is due.
-    private func sweepPartialsIfDue(at root: URL, _ d: Destination) {
-        let now = Date()
-        let due = lock.withLock { () -> Bool in
-            guard !sweeping.contains(d.id), PartialFiles.sweepDue(lastSweep: lastSweeps[d.id], now: now) else {
-                return false
-            }
-            sweeping.insert(d.id)
-            lastSweeps[d.id] = now
-            return true
-        }
-        guard due else { return }
-        let thread = Thread { [self] in
-            let removed = PartialFiles.sweep(root: root, now: Date()) { [log] path, code in
-                log("\(d.name): couldn't remove the old temp file \(path): \(String(cString: strerror(code)))")
-            }
-            lock.withLock { _ = sweeping.remove(d.id) }
-            log("\(d.name): removed \(removed) old temp file\(removed == 1 ? "" : "s") left from earlier copies")
-        }
-        thread.name = "DewPoint temp file sweep"
-        thread.qualityOfService = .background
-        thread.start()
     }
 
     private func failed(_ code: Int32, _ root: URL, _ d: Destination, _ step: String) -> Result<URL, DestinationProblem> {

@@ -13,25 +13,35 @@ public enum WriteError: Error, Equatable {
     case destinationGone
     case sizeMismatch(expected: Int64, got: Int64)
     case io(String)
+    /// The bytes read back from the destination are not the bytes the source gave.
+    case verifyFailed
 }
 
 /// The only way files reach the destination. Content is written to a hidden temp file
-/// next to the target and renamed into place once complete, so a half-written file never
-/// has a real name. A file that is replaced is moved to `.versions`, never deleted.
+/// next to the target, hashed as it is written, then read back from the destination with
+/// caching off and hashed again. Only when both hashes match is the temp file renamed into
+/// place, so a half-written or damaged file never has a real name. A file that is replaced
+/// is moved to `.versions`, never deleted.
 public struct SafeWriter: Sendable {
     static let partialPrefix = ".partial-"
+    static let chunkSize = 1_048_576
     private static let maxNameBytes = 255
 
     private let root: URL
     private let now: @Sendable () -> Date
+    /// For tests: runs on the closed temp file just before it is read back.
+    var beforeReadBack: (@Sendable (URL) throws -> Void)?
 
     public init(root: URL, now: @escaping @Sendable () -> Date = Date.init) {
         self.root = root
         self.now = now
     }
 
+    /// Writes what `produce` hands the sink to `relativePath`. Throws `.sizeMismatch` if the
+    /// source gave other than `expectedSize` bytes, and `.verifyFailed` if the destination
+    /// does not give back the bytes it was given.
     public func write(relativePath: String, expectedSize: Int64?,
-                      produce: (URL) async throws -> Void) async throws -> WriteResult {
+                      produce: (ByteSink) async throws -> Void) async throws -> WriteResult {
         guard rootExists() else { throw WriteError.destinationGone }
         let fm = FileManager.default
         let target = root.appendingPathComponent(relativePath)
@@ -44,17 +54,48 @@ public struct SafeWriter: Sendable {
         }
 
         let temp = directory.appendingPathComponent(Self.tempName(for: target.lastPathComponent))
+        var sink: HashingFileSink?
         do {
-            try await produce(temp)
-            let size = try Self.fileSize(temp)
-            if let expectedSize, expectedSize != size {
-                throw WriteError.sizeMismatch(expected: expectedSize, got: size)
+            let opened = try HashingFileSink(creating: temp)
+            sink = opened
+            try await produce(opened)
+            let written = try opened.finish()
+            if let expectedSize, expectedSize != written.size {
+                throw WriteError.sizeMismatch(expected: expectedSize, got: written.size)
             }
-            let hash = try Self.sha256(of: temp)
-            return try place(temp: temp, at: target, relativePath: relativePath, size: size, hash: hash)
+            try beforeReadBack?(temp)
+            let readBack = try Self.uncachedSHA256(of: temp)
+            guard readBack.size == written.size, readBack.hash == written.hash else {
+                throw WriteError.verifyFailed
+            }
+            return try place(temp: temp, at: target, relativePath: relativePath,
+                             size: written.size, hash: written.hash)
         } catch {
+            sink?.abandon()
             try? fm.removeItem(at: temp)
             throw failure(error)
+        }
+    }
+
+    /// Writes `data` only if the file there now holds something else (or nothing), through
+    /// the same verified path as `write`. Used for files the app makes itself, such as
+    /// album lists.
+    @discardableResult
+    public func writeIfChanged(relativePath: String, data: Data) async throws -> WriteResult {
+        guard rootExists() else { throw WriteError.destinationGone }
+        let target = root.appendingPathComponent(relativePath)
+        let hash = Self.hex(SHA256.hash(data: data))
+        do {
+            if FileManager.default.fileExists(atPath: target.path),
+               try Self.uncachedSHA256(of: target).hash == hash {
+                return WriteResult(relativePath: relativePath, size: Int64(data.count), sha256: hash,
+                                   versionedPrevious: nil)
+            }
+        } catch {
+            throw failure(error)
+        }
+        return try await write(relativePath: relativePath, expectedSize: Int64(data.count)) { sink in
+            try sink.write(data)
         }
     }
 
@@ -86,7 +127,7 @@ public struct SafeWriter: Sendable {
             return WriteResult(relativePath: relativePath, size: size, sha256: hash, versionedPrevious: nil)
         }
 
-        if try Self.sha256(of: target) == hash {
+        if try Self.uncachedSHA256(of: target).hash == hash {
             try fm.removeItem(at: temp)
             return WriteResult(relativePath: relativePath, size: size, sha256: hash, versionedPrevious: nil)
         }
@@ -161,18 +202,112 @@ public struct SafeWriter: Sendable {
         return prefix + String(chars)
     }
 
-    private static func fileSize(_ url: URL) throws -> Int64 {
-        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
-        return (attributes[.size] as? NSNumber)?.int64Value ?? 0
+    /// Hashes the file through a fresh descriptor with caching off, so the bytes come from
+    /// the destination rather than from what this Mac still remembers writing.
+    static func uncachedSHA256(of url: URL) throws -> (hash: String, size: Int64) {
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { throw POSIXError.current() }
+        defer { close(fd) }
+        guard fcntl(fd, F_NOCACHE, 1) != -1 else { throw POSIXError.current() }
+        var hasher = SHA256()
+        var size: Int64 = 0
+        var buffer = [UInt8](repeating: 0, count: chunkSize)
+        while true {
+            let count = buffer.withUnsafeMutableBytes { read(fd, $0.baseAddress, chunkSize) }
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw POSIXError.current()
+            }
+            if count == 0 { break }
+            buffer.withUnsafeBytes { hasher.update(bufferPointer: UnsafeRawBufferPointer(rebasing: $0[..<count])) }
+            size += Int64(count)
+        }
+        return (hex(hasher.finalize()), size)
     }
 
-    private static func sha256(of url: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        while let chunk = try handle.read(upToCount: 1_048_576), !chunk.isEmpty {
-            hasher.update(data: chunk)
+    static func hex(_ digest: SHA256.Digest) -> String {
+        digest.map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+extension POSIXError {
+    /// The error for the current `errno`.
+    static func current() -> POSIXError {
+        POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+}
+
+/// The sink `SafeWriter` hands a source: appends each chunk to the temp file and hashes it
+/// on the way. Safe to call from any thread; calls are serialised, so chunks land in the
+/// order they are given. Once finished or abandoned it refuses further writes, so a late
+/// callback from a source cannot change a file that has been checked.
+final class HashingFileSink: ByteSink, @unchecked Sendable {
+    private let lock = NSLock()
+    private var fd: Int32
+    private var hasher = SHA256()
+    private var size: Int64 = 0
+    /// The first write error, thrown again by `finish` even if the source swallowed it.
+    private var failed: Error?
+
+    init(creating url: URL) throws {
+        fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o644)
+        guard fd >= 0 else { throw POSIXError.current() }
+        // Keep written pages out of the cache, so the read-back has less to find there.
+        _ = fcntl(fd, F_NOCACHE, 1)
+    }
+
+    func write(_ data: Data) throws {
+        try lock.withLock {
+            if let failed { throw failed }
+            guard fd >= 0 else { throw WriteError.io("Write after the file was closed") }
+            do {
+                try data.withUnsafeBytes { bytes in
+                    var offset = 0
+                    while offset < bytes.count {
+                        let count = Darwin.write(fd, bytes.baseAddress! + offset, bytes.count - offset)
+                        if count < 0 {
+                            if errno == EINTR { continue }
+                            throw POSIXError.current()
+                        }
+                        offset += count
+                    }
+                }
+            } catch {
+                failed = error
+                throw error
+            }
+            hasher.update(data: data)
+            size += Int64(data.count)
         }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Flushes the file to the destination and closes it. Returns the hash and size of
+    /// everything the source handed over.
+    func finish() throws -> (hash: String, size: Int64) {
+        try lock.withLock {
+            guard fd >= 0 else { throw WriteError.io("The file was already closed") }
+            let descriptor = fd
+            fd = -1
+            if let failed {
+                close(descriptor)
+                throw failed
+            }
+            guard fsync(descriptor) == 0 else {
+                let error = POSIXError.current()
+                close(descriptor)
+                throw error
+            }
+            // On a network share, close can report a write the server refused.
+            guard close(descriptor) == 0 else { throw POSIXError.current() }
+            return (SafeWriter.hex(hasher.finalize()), size)
+        }
+    }
+
+    /// Closes the file without checking anything, after a failure.
+    func abandon() {
+        lock.withLock {
+            if fd >= 0 { close(fd) }
+            fd = -1
+        }
     }
 }

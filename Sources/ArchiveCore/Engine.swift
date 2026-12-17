@@ -16,6 +16,8 @@ public actor Engine {
     static let rateWindow = 20
     /// Write failures in a row (no success between) that stop a destination's run.
     static let failureLimit = 5
+    /// Copies that read back wrong, in one run of a destination, that stop it.
+    static let verifyFailureLimit = 3
     /// Copied files checked between yields during a full re-check.
     static let checkChunk = 500
     /// The remaining count and estimate are refreshed at most this often during a run.
@@ -44,6 +46,8 @@ public actor Engine {
     private var fullRequested = false
     private var recent: [(bytes: Int64, seconds: TimeInterval)] = []
     private var progress: [DestinationID: (at: Date, status: ArchiveStatus)] = [:]
+    /// For tests: handed to every writer, see `SafeWriter.beforeReadBack`.
+    private var beforeReadBack: (@Sendable (URL) throws -> Void)?
 
     private enum Outcome {
         case copied
@@ -53,6 +57,8 @@ public actor Engine {
         case failed(Error)
         /// Written, but the ledger could not record it; copied again (a no-op) next run.
         case notRecorded
+        /// What the destination gave back was not what was written, also when retried.
+        case verifyFailed
         case destinationGone
     }
 
@@ -77,6 +83,17 @@ public actor Engine {
         self.floor = floor
         self.now = now
         self.fileExists = fileExists
+    }
+
+    /// For tests: runs on each temp file just before it is read back.
+    func setBeforeReadBack(_ hook: (@Sendable (URL) throws -> Void)?) {
+        beforeReadBack = hook
+    }
+
+    private func makeWriter(root: URL) -> SafeWriter {
+        var writer = SafeWriter(root: root, now: now)
+        writer.beforeReadBack = beforeReadBack
+        return writer
     }
 
     /// False for ENOENT or ENOTDIR; throws the POSIX error for anything else.
@@ -178,7 +195,7 @@ public actor Engine {
     /// they are; changed ones keep their old version, as any file does.
     private func writeAlbumLists(_ albums: [(file: String, ids: [String])], to destination: Destination) async {
         guard case .success(let root) = await resolver.resolve(destination) else { return }
-        let writer = SafeWriter(root: root, now: now)
+        let writer = makeWriter(root: root)
         for album in albums {
             if stopRequested { return }
             let paths = album.ids.compactMap { id -> String? in
@@ -187,9 +204,7 @@ public actor Engine {
             if paths.isEmpty { continue }
             let text = paths.sorted().map { $0 + "\n" }.joined()
             do {
-                _ = try await writer.write(relativePath: "Albums/\(album.file)", expectedSize: nil) { url in
-                    try Data(text.utf8).write(to: url)
-                }
+                try await writer.writeIfChanged(relativePath: "Albums/\(album.file)", data: Data(text.utf8))
             } catch WriteError.destinationGone {
                 return
             } catch {
@@ -224,7 +239,7 @@ public actor Engine {
             root = url
         }
         lastSeen[destination.id] = now()
-        let writer = SafeWriter(root: root, now: now)
+        let writer = makeWriter(root: root)
 
         do {
             _ = try writer.cleanupPartials()
@@ -241,6 +256,7 @@ public actor Engine {
         progress[destination.id] = nil
         var skipped: Set<ItemKey> = []
         var failuresInARow = 0
+        var verifyFailures = 0
         while !stopRequested {
             let batch: [SourceItem]
             do {
@@ -255,11 +271,17 @@ public actor Engine {
                 if stopRequested { break }
                 if let paused = checkDisk() { return paused }
                 publish(progressStatus(for: destination.id), for: destination.id)
-                switch await copy(item, to: destination.id, with: writer) {
+                switch await copy(item, to: destination.id, with: writer, verifyFailures: &verifyFailures) {
                 case .copied:
                     failuresInARow = 0
                 case .skipped, .notRecorded:
                     skipped.insert(ItemKey(item))
+                case .verifyFailed:
+                    // Not counted as a failure in a row: the copy was written, it just came back wrong.
+                    skipped.insert(ItemKey(item))
+                    if verifyFailures >= Self.verifyFailureLimit {
+                        return .needsAttention("Copies to \(destination.name) don't match after writing. The NAS may have a disk problem.")
+                    }
                 case .failed(let error):
                     skipped.insert(ItemKey(item))
                     failuresInARow += 1
@@ -283,9 +305,11 @@ public actor Engine {
         return copyingStatus(for: destination.id)
     }
 
-    /// Copies one item. It stays pending unless the copy fully succeeds.
-    private func copy(_ item: SourceItem, to destination: DestinationID,
-                      with writer: SafeWriter) async -> Outcome {
+    /// Copies one item. It stays pending unless the copy fully succeeds. A copy that reads
+    /// back wrong is tried once more at once; every such failure adds to `verifyFailures`,
+    /// and none is retried once that reaches the limit.
+    private func copy(_ item: SourceItem, to destination: DestinationID, with writer: SafeWriter,
+                      verifyFailures: inout Int) async -> Outcome {
         guard let index = sources.firstIndex(where: { $0.scope == item.scope }) else { return .skipped }
         let source = sources[index]
         let relativePath: String
@@ -295,12 +319,28 @@ public actor Engine {
             return .skipped
         }
 
+        var outcome = await attempt(item, from: index, at: relativePath, to: destination, with: writer)
+        if case .verifyFailed = outcome {
+            verifyFailures += 1
+            if verifyFailures < Self.verifyFailureLimit {
+                outcome = await attempt(item, from: index, at: relativePath, to: destination, with: writer)
+                if case .verifyFailed = outcome { verifyFailures += 1 }
+            }
+        }
+        await source.release(item)
+        return outcome
+    }
+
+    /// One try at copying an item, without giving it back to its source.
+    private func attempt(_ item: SourceItem, from index: Int, at relativePath: String,
+                         to destination: DestinationID, with writer: SafeWriter) async -> Outcome {
+        let source = sources[index]
         let started = now()
         let outcome: Outcome
         do {
             let result = try await writer.write(relativePath: relativePath,
-                                                expectedSize: item.size > 0 ? item.size : nil) { url in
-                try await source.export(item, to: url)
+                                                expectedSize: item.size > 0 ? item.size : nil) { sink in
+                try await source.export(item, into: sink)
             }
             let finished = now()
             lastSeen[destination] = finished
@@ -321,12 +361,13 @@ public actor Engine {
         } catch WriteError.sizeMismatch {
             // Changed at the source while copying.
             outcome = .skipped
+        } catch WriteError.verifyFailed {
+            outcome = .verifyFailed
         } catch is CancellationError {
             outcome = .skipped
         } catch {
             outcome = .failed(error)
         }
-        await source.release(item)
         return outcome
     }
 

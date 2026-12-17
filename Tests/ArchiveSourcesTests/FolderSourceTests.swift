@@ -57,17 +57,62 @@ private func write(_ text: String, _ root: URL, _ path: String) throws {
     #expect(before != after)
 }
 
-@Test func exportCopiesBytes() async throws {
+/// Keeps every chunk it is given.
+private final class RecordingSink: ByteSink, @unchecked Sendable {
+    private let lock = NSLock()
+    private var chunks: [Data] = []
+    func write(_ data: Data) throws { lock.withLock { chunks.append(data) } }
+    var received: [Data] { lock.withLock { chunks } }
+}
+
+private struct SinkFull: Error {}
+
+private struct FailingSink: ByteSink {
+    func write(_ data: Data) throws { throw SinkFull() }
+}
+
+@Test func exportStreamsTheExactBytes() async throws {
     let root = try makeTree()
     defer { try? FileManager.default.removeItem(at: root) }
-    try write("hello", root, "Sub/f.txt")
+    // Two full chunks and a bit, so chunking and order both show.
+    let bytes = Data((0..<(2 * 1_048_576 + 12_345)).map { UInt8(truncatingIfNeeded: $0 &* 7 &+ $0 >> 11) })
+    try FileManager.default.createDirectory(at: root.appending(path: "Sub"), withIntermediateDirectories: true)
+    try bytes.write(to: root.appending(path: "Sub/f.bin"))
     let source = FolderSource(root: root, kind: .driveFile, folderName: nil)
     let item = try await source.scan()[0]
-    let out = root.appending(path: "copy.txt")
-    try await source.export(item, to: out)
-    #expect(try String(contentsOf: out, encoding: .utf8) == "hello")
+    let sink = RecordingSink()
+    try await source.export(item, into: sink)
+    #expect(sink.received.map(\.count) == [1_048_576, 1_048_576, 12_345])
+    #expect(sink.received.reduce(Data(), +) == bytes)
     await source.release(item)
-    #expect(FileManager.default.fileExists(atPath: root.appending(path: "Sub/f.txt").path))
+    #expect(FileManager.default.fileExists(atPath: root.appending(path: "Sub/f.bin").path))
+}
+
+@Test func exportThroughSafeWriterIsVerified() async throws {
+    let root = try makeTree()
+    let archive = try makeTree()
+    defer {
+        try? FileManager.default.removeItem(at: root)
+        try? FileManager.default.removeItem(at: archive)
+    }
+    let bytes = Data((0..<1_500_000).map { UInt8(truncatingIfNeeded: $0 / 3) })
+    try bytes.write(to: root.appending(path: "f.bin"))
+    let source = FolderSource(root: root, kind: .driveFile, folderName: nil)
+    let item = try await source.scan()[0]
+    let result = try await SafeWriter(root: archive).write(relativePath: "Drive/f.bin", expectedSize: item.size) { sink in
+        try await source.export(item, into: sink)
+    }
+    #expect(try Data(contentsOf: archive.appending(path: "Drive/f.bin")) == bytes)
+    #expect(result.size == Int64(bytes.count))
+}
+
+@Test func sinkErrorEndsTheExport() async throws {
+    let root = try makeTree()
+    defer { try? FileManager.default.removeItem(at: root) }
+    try write("hello", root, "f.txt")
+    let source = FolderSource(root: root, kind: .driveFile, folderName: nil)
+    let item = try await source.scan()[0]
+    await #expect(throws: SinkFull.self) { try await source.export(item, into: FailingSink()) }
 }
 
 @Test func exportOfMissingFileThrows() async throws {
@@ -78,7 +123,7 @@ private func write(_ text: String, _ root: URL, _ path: String) throws {
     let item = try await source.scan()[0]
     try FileManager.default.removeItem(at: root.appending(path: "f.txt"))
     await #expect(throws: (any Error).self) {
-        try await source.export(item, to: root.appending(path: "out.txt"))
+        try await source.export(item, into: RecordingSink())
     }
 }
 

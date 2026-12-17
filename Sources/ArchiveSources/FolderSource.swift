@@ -2,8 +2,8 @@ import ArchiveCore
 import Foundation
 
 /// iCloud Drive or a chosen folder. Scanning only reads metadata, so it never downloads
-/// anything; export reads through a file coordinator, which downloads a cloud-only file,
-/// and release gives such a file back (evicts it) afterwards.
+/// anything; export streams the file through a file coordinator, which downloads a
+/// cloud-only file, and release gives such a file back (evicts it) afterwards.
 public final class FolderSource: Source, @unchecked Sendable {
     public let kinds: Set<ItemKind>
     public let folderName: String?
@@ -104,28 +104,47 @@ public final class FolderSource: Source, @unchecked Sendable {
         return items
     }
 
-    public func export(_ item: SourceItem, to url: URL) async throws {
+    /// Bytes read from the file per write to the sink.
+    static let chunkSize = 1_048_576
+
+    public func export(_ item: SourceItem, into sink: ByteSink) async throws {
         let source = fileURL(for: item)
         let cloudOnly = (try? source.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]))?
             .ubiquitousItemDownloadingStatus == .notDownloaded
         lock.withLock {
             if cloudOnly { wasCloudOnly.insert(item.id) } else { wasCloudOnly.remove(item.id) }
         }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            DispatchQueue.global(qos: .utility).async {
-                var coordinationError: NSError?
-                var copyError: Error?
-                NSFileCoordinator(filePresenter: nil).coordinate(
-                    readingItemAt: source, options: [], error: &coordinationError
-                ) { readable in
-                    do { try FileManager.default.copyItem(at: readable, to: url) } catch { copyError = error }
-                }
-                if let error = copyError ?? coordinationError {
-                    continuation.resume(throwing: error)
-                } else {
-                    continuation.resume()
+        let cancelled = CancelFlag()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                DispatchQueue.global(qos: .utility).async {
+                    var coordinationError: NSError?
+                    var readError: Error?
+                    NSFileCoordinator(filePresenter: nil).coordinate(
+                        readingItemAt: source, options: [], error: &coordinationError
+                    ) { readable in
+                        do { try Self.stream(readable, into: sink, cancelled: cancelled) } catch { readError = error }
+                    }
+                    if let error = readError ?? coordinationError {
+                        continuation.resume(throwing: error)
+                    } else {
+                        continuation.resume()
+                    }
                 }
             }
+        } onCancel: {
+            cancelled.set()
+        }
+    }
+
+    /// Hands the file's bytes to the sink in order, `chunkSize` at a time.
+    static func stream(_ url: URL, into sink: ByteSink, cancelled: CancelFlag) throws {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        while true {
+            if cancelled.isSet { throw CancellationError() }
+            guard let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty else { return }
+            try sink.write(chunk)
         }
     }
 

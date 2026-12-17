@@ -91,7 +91,7 @@ public final class PhotosSource: Source, AlbumListing {
 
     // MARK: Export
 
-    public func export(_ item: SourceItem, to url: URL) async throws {
+    public func export(_ item: SourceItem, into sink: ByteSink) async throws {
         try Self.checkAccess()
         guard let hash = item.id.lastIndex(of: "#"), let type = Int(item.id[item.id.index(after: hash)...]) else {
             throw SourceError.gone(item.id)
@@ -104,10 +104,27 @@ public final class PhotosSource: Source, AlbumListing {
         }
         let requestOptions = PHAssetResourceRequestOptions()
         requestOptions.isNetworkAccessAllowed = true
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            PHAssetResourceManager.default().writeData(for: resource, toFile: url, options: requestOptions) { error in
-                if let error { continuation.resume(throwing: error) } else { continuation.resume() }
+        let request = DataRequest()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                // PhotoKit hands over the bytes in order, on one queue of its own.
+                let id = PHAssetResourceManager.default().requestData(
+                    for: resource, options: requestOptions,
+                    dataReceivedHandler: { data in
+                        guard !request.isStopped else { return }
+                        do { try sink.write(data) } catch { request.fail(error) }
+                    },
+                    completionHandler: { error in
+                        if let error = request.failure ?? error {
+                            continuation.resume(throwing: error)
+                        } else {
+                            continuation.resume()
+                        }
+                    })
+                request.started(id)
             }
+        } onCancel: {
+            request.fail(CancellationError())
         }
     }
 
@@ -166,5 +183,35 @@ public final class PhotosSource: Source, AlbumListing {
         case .authorized, .limited: return
         default: throw SourceError.accessDenied("Photos")
         }
+    }
+}
+
+/// A PhotoKit data request that can be stopped from another thread (task cancellation, or
+/// the sink failing), also before PhotoKit has returned its id.
+private final class DataRequest: @unchecked Sendable {
+    private let lock = NSLock()
+    private var id: PHAssetResourceDataRequestID?
+    private var error: Error?
+
+    /// Why the request was stopped, if it was. Thrown in place of PhotoKit's own error.
+    var failure: Error? { lock.withLock { error } }
+    var isStopped: Bool { failure != nil }
+
+    func started(_ id: PHAssetResourceDataRequestID) {
+        let stopNow = lock.withLock { () -> Bool in
+            self.id = id
+            return error != nil
+        }
+        if stopNow { PHAssetResourceManager.default().cancelDataRequest(id) }
+    }
+
+    /// Records the first reason to stop and cancels the request once its id is known.
+    func fail(_ reason: Error) {
+        let id = lock.withLock { () -> PHAssetResourceDataRequestID? in
+            guard error == nil else { return nil }
+            error = reason
+            return self.id
+        }
+        if let id { PHAssetResourceManager.default().cancelDataRequest(id) }
     }
 }

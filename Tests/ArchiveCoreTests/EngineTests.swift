@@ -19,6 +19,7 @@ private func threeItems() -> [SourceItem] {
 
 private func path(_ item: SourceItem) -> String { Paths.relativePath(for: item, folderName: nil) }
 
+
 /// Makes every later insert into the ledger's copies table fail, through a second connection.
 private func breakCopiesTable(at file: URL) throws {
     var db: OpaquePointer?
@@ -41,7 +42,7 @@ private final class FakeAlbumSource: Source, AlbumListing, @unchecked Sendable {
     var folderName: String? { inner.folderName }
     var scope: String { inner.scope }
     func scan() async throws -> [SourceItem] { try await inner.scan() }
-    func export(_ item: SourceItem, to url: URL) async throws { try await inner.export(item, to: url) }
+    func export(_ item: SourceItem, into sink: ByteSink) async throws { try await inner.export(item, into: sink) }
     func release(_ item: SourceItem) async { await inner.release(item) }
     func albumLists() async -> [String: [String]] { lists.get() }
 }
@@ -398,6 +399,73 @@ private struct Rig {
         await rig.engine.runOnce(full: false)
         #expect(rig.source.exported.get().count == 8)
         if case .needsAttention = await rig.status() { Issue.record("four failures in a row is not enough") }
+    }
+
+    @Test func verifyFailureIsRetriedOnce() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        let corrupted = Locked(0)
+        await rig.engine.setBeforeReadBack { url in
+            guard url.lastPathComponent.hasSuffix("-b.jpg"), corrupted.update({ n -> Int in n += 1; return n }) == 1 else { return }
+            try flipFirstByte(url)
+        }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(rig.source.exported.get() == ["a", "b", "b", "c"])
+        #expect(rig.source.released.get().filter { $0 == "b" }.count == 1)
+        for i in threeItems() { #expect(rig.exists(path(i))) }
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
+    }
+
+    @Test func itemThatFailsVerifyTwiceStaysPending() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        await rig.engine.setBeforeReadBack { url in
+            if url.lastPathComponent.hasSuffix("-b.jpg") { try flipFirstByte(url) }
+        }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(rig.source.exported.get() == ["a", "b", "b", "c"])
+        #expect(try rig.ledger.pending(for: rig.destination.id, limit: 10).map(\.id) == ["b"])
+        #expect(!rig.exists(path(threeItems()[0])))
+        #expect(await rig.status() == .copying(remaining: 1, eta: nil))
+    }
+
+    @Test func repeatedVerifyFailuresNeedAttention() async throws {
+        let items = (1...5).map { item("i\($0)", daysOld: $0) }
+        let rig = try Rig(items: items)
+        defer { rig.cleanUp() }
+        await rig.engine.setBeforeReadBack { url in try flipFirstByte(url) }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        // i1 and its retry, then i2: three in one run.
+        #expect(rig.source.exported.get() == ["i1", "i1", "i2"])
+        #expect(await rig.status() == .needsAttention(
+            "Copies to Synology don't match after writing. The NAS may have a disk problem."))
+        for i in items { #expect(!rig.exists(path(i))) }
+        #expect(try rig.ledger.stats(for: rig.destination.id).pending == 5)
+
+        // The count starts again with each run.
+        await rig.engine.setBeforeReadBack(nil)
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
+    }
+
+    @Test func verifyFailuresAreNotCountedAsAFullDestination() async throws {
+        let items = (1...6).map { item("i\($0)", daysOld: $0) }
+        let rig = try Rig(items: items)
+        defer { rig.cleanUp() }
+        rig.source.beforeExport.set { item in
+            if ["i1", "i2", "i3", "i4"].contains(item.id) { throw CocoaError(.fileWriteOutOfSpace) }
+        }
+        await rig.engine.setBeforeReadBack { url in
+            if url.lastPathComponent.hasSuffix("-i5.jpg") { try flipFirstByte(url) }
+        }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(rig.source.exported.get() == ["i1", "i2", "i3", "i4", "i5", "i5", "i6"])
+        #expect(rig.exists(path(items[5])))
+        if case .needsAttention(let text) = await rig.status() { Issue.record("unexpected attention: \(text)") }
     }
 
     @Test func caughtUpSurvivesARestart() async throws {

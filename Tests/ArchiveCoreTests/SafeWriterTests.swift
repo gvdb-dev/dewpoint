@@ -10,9 +10,14 @@ private func makeRoot() throws -> URL {
     return root
 }
 
-private func write(_ text: String) -> @Sendable (URL) async throws -> Void {
-    { url in try Data(text.utf8).write(to: url) }
+private func write(_ text: String) -> @Sendable (ByteSink) async throws -> Void {
+    { sink in try sink.write(Data(text.utf8)) }
 }
+
+private func hex(_ data: Data) -> String {
+    SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+}
+
 
 private func partials(in root: URL) -> [String] {
     let files = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil)?
@@ -40,8 +45,8 @@ private struct Boom: Error {}
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         await #expect(throws: Boom.self) {
-            try await SafeWriter(root: root).write(relativePath: "d/a.jpg", expectedSize: nil) { url in
-                try Data([1, 2]).write(to: url)
+            try await SafeWriter(root: root).write(relativePath: "d/a.jpg", expectedSize: nil) { sink in
+                try sink.write(Data([1, 2]))
                 throw Boom()
             }
         }
@@ -110,8 +115,8 @@ private struct Boom: Error {}
     @Test func rootVanishingDuringProduceIsDestinationGone() async throws {
         let root = try makeRoot()
         await #expect(throws: WriteError.destinationGone) {
-            try await SafeWriter(root: root).write(relativePath: "a.txt", expectedSize: nil) { url in
-                try Data("abc".utf8).write(to: url)
+            try await SafeWriter(root: root).write(relativePath: "a.txt", expectedSize: nil) { sink in
+                try sink.write(Data("abc".utf8))
                 try FileManager.default.removeItem(at: root)
             }
         }
@@ -150,6 +155,130 @@ private struct Boom: Error {}
         let name = String(repeating: "a", count: 251) + ".jpg"
         _ = try await SafeWriter(root: root).write(relativePath: name, expectedSize: nil, produce: write("abc"))
         #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent(name).path))
+    }
+
+    @Test func sourceHashMatchesReadBack() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        // More than one read-back chunk, handed over in uneven pieces.
+        let bytes = Data((0..<2_500_000).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ $0 / 7) })
+        let readBacks = Locked<[String]>([])
+        var writer = SafeWriter(root: root)
+        writer.beforeReadBack = { url in readBacks.update { $0.append(url.lastPathComponent) } }
+        let result = try await writer.write(relativePath: "Photos/big.mov", expectedSize: Int64(bytes.count)) { sink in
+            var offset = 0
+            for size in [1, 700_000, 1_048_576, 3] + Array(repeating: 1_000_000, count: 3) where offset < bytes.count {
+                let end = min(bytes.count, offset + size)
+                try sink.write(bytes.subdata(in: offset..<end))
+                offset = end
+            }
+        }
+        #expect(result.sha256 == hex(bytes))
+        #expect(result.size == Int64(bytes.count))
+        #expect(try Data(contentsOf: root.appendingPathComponent("Photos/big.mov")) == bytes)
+        #expect(readBacks.get().count == 1)
+        #expect(readBacks.get().first?.hasPrefix(".partial-") == true)
+        #expect(partials(in: root).isEmpty)
+    }
+
+    @Test func emptyFileIsVerified() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let result = try await SafeWriter(root: root).write(relativePath: "e.txt", expectedSize: nil) { _ in }
+        #expect(result.size == 0)
+        #expect(result.sha256 == hex(Data()))
+        #expect(try Data(contentsOf: root.appendingPathComponent("e.txt")).isEmpty)
+    }
+
+    @Test func mismatchIsNotRenamed() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var writer = SafeWriter(root: root)
+        writer.beforeReadBack = { url in try flipFirstByte(url) }
+        await #expect(throws: WriteError.verifyFailed) {
+            try await writer.write(relativePath: "Photos/a.jpg", expectedSize: 3, produce: write("abc"))
+        }
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("Photos/a.jpg").path))
+        #expect(partials(in: root).isEmpty)
+    }
+
+    @Test func mismatchLeavesTheOldFileInPlace() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var writer = SafeWriter(root: root)
+        _ = try await writer.write(relativePath: "n.txt", expectedSize: nil, produce: write("old"))
+        writer.beforeReadBack = { url in try flipFirstByte(url) }
+        await #expect(throws: WriteError.verifyFailed) {
+            try await writer.write(relativePath: "n.txt", expectedSize: nil, produce: write("new"))
+        }
+        #expect(try String(contentsOf: root.appendingPathComponent("n.txt"), encoding: .utf8) == "old")
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(".versions").path))
+        #expect(partials(in: root).isEmpty)
+    }
+
+    @Test func networkLossDuringReadBackIsDestinationGone() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var writer = SafeWriter(root: root)
+        writer.beforeReadBack = { _ in
+            throw NSError(domain: NSCocoaErrorDomain, code: 512, userInfo: [
+                NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))])
+        }
+        await #expect(throws: WriteError.destinationGone) {
+            try await writer.write(relativePath: "a.txt", expectedSize: nil, produce: write("abc"))
+        }
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("a.txt").path))
+        #expect(partials(in: root).isEmpty)
+    }
+
+    @Test func lateWritesAreRefused() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let kept = Locked<ByteSink?>(nil)
+        _ = try await SafeWriter(root: root).write(relativePath: "a.txt", expectedSize: nil) { sink in
+            kept.set(sink)
+            try sink.write(Data("abc".utf8))
+        }
+        // A source callback that arrives after the export returned must not touch the file.
+        #expect(throws: WriteError.self) { try kept.get()?.write(Data("x".utf8)) }
+        #expect(try String(contentsOf: root.appendingPathComponent("a.txt"), encoding: .utf8) == "abc")
+    }
+
+    @Test func writeIfChangedSkipsSameContent() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let now = utc("2026-12-17T09:05:03Z")
+        let readBacks = Locked(0)
+        var writer = SafeWriter(root: root, now: { now })
+        writer.beforeReadBack = { _ in readBacks.update { $0 += 1 } }
+
+        let first = try await writer.writeIfChanged(relativePath: "Albums/Trip.txt", data: Data("a\n".utf8))
+        #expect(first.sha256 == hex(Data("a\n".utf8)))
+        #expect(readBacks.get() == 1)
+
+        let same = try await writer.writeIfChanged(relativePath: "Albums/Trip.txt", data: Data("a\n".utf8))
+        #expect(same.sha256 == first.sha256)
+        #expect(same.versionedPrevious == nil)
+        #expect(readBacks.get() == 1)
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent(".versions").path))
+
+        let changed = try await writer.writeIfChanged(relativePath: "Albums/Trip.txt", data: Data("a\nb\n".utf8))
+        #expect(readBacks.get() == 2)
+        #expect(changed.versionedPrevious == ".versions/Albums/Trip.txt/2026-12-17 090503 Trip.txt")
+        #expect(try String(contentsOf: root.appendingPathComponent("Albums/Trip.txt"), encoding: .utf8) == "a\nb\n")
+        #expect(partials(in: root).isEmpty)
+    }
+
+    @Test func writeIfChangedIsVerified() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var writer = SafeWriter(root: root)
+        writer.beforeReadBack = { url in try flipFirstByte(url) }
+        await #expect(throws: WriteError.verifyFailed) {
+            try await writer.writeIfChanged(relativePath: "Albums/Trip.txt", data: Data("a\n".utf8))
+        }
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("Albums/Trip.txt").path))
+        #expect(partials(in: root).isEmpty)
     }
 
     @Test func cleanupRemovesOnlyPartials() throws {

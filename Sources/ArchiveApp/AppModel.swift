@@ -26,7 +26,14 @@ final class AppModel {
     static let reminderCheckInterval: TimeInterval = 15 * 60
 
     let entitlements: any Entitlements
-    var isPro: Bool { entitlements.isPro }
+    /// As the entitlements last said; a purchase or a refund mid-session changes it.
+    private(set) var isPro: Bool
+    /// Pro's price in the buyer's currency, once the store has said.
+    private(set) var proPrice: String?
+    /// Whether this build sells Pro (the open app doesn't).
+    var canPurchase: Bool { entitlements.canPurchase }
+    /// "That's in Pro", with the store's price when known.
+    var pitch: String { ProLimits.pitch(price: proPrice) }
 
     private(set) var settings: AppSettings
     /// The engine's statuses, as last read.
@@ -71,6 +78,8 @@ final class AppModel {
 
     init(entitlements: any Entitlements = FreeEntitlements()) {
         self.entitlements = entitlements
+        isPro = entitlements.isPro
+        proPrice = entitlements.price
         let log = ActivityLog(url: AppFiles.log)
         self.log = log
         settings = AppFiles.loadSettings(log: log)
@@ -98,6 +107,7 @@ final class AppModel {
                   + (settings.setupDone ? "" : ", not set up yet"))
 
         observeSleepAndQuit()
+        entitlements.observeChanges { [weak self] in self?.entitlementsChanged() }
         if settings.setupDone { reconfigure() }
         Task { [weak self] in
             while true {
@@ -475,6 +485,39 @@ final class AppModel {
             rerunAfterRebuild = nil
             startRun(full: full, reason: full ? "Check everything, again after new settings" : "run again after new settings")
         }
+    }
+
+    // MARK: Pro
+
+    /// Pro bought, restored, refunded or revoked: settings unlock (or lock) at once, and the
+    /// engine is rebuilt with the destinations and folders now allowed.
+    private func entitlementsChanged() {
+        proPrice = entitlements.price
+        let now = entitlements.isPro
+        guard now != isPro else { return }
+        isPro = now
+        log.write(now ? "Pro unlocked" : "Pro no longer unlocked")
+        if settings.setupDone { reconfigure() }
+    }
+
+    /// Buys Pro; the text to show if it didn't go through.
+    func buyPro() async -> String? {
+        log.write("Buy Pro")
+        do {
+            try await entitlements.buy()
+            return nil
+        } catch {
+            log.write("Buying Pro failed: \(error)")
+            return "The purchase didn't go through. Nothing was charged."
+        }
+    }
+
+    /// Restores Pro; the text to show if nothing was found.
+    func restorePurchases() async -> String? {
+        log.write("Restore purchases")
+        await entitlements.restore()
+        entitlementsChanged()
+        return isPro ? nil : "No purchase of DewPoint Pro was found for this Apple Account."
     }
 
     // MARK: Problems

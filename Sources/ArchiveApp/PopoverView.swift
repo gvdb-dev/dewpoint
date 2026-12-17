@@ -102,7 +102,7 @@ struct DestinationRow: View {
                     }
                 }
             } else {
-                Text("Not copied to. \(ProLimits.pitch)").font(.caption).foregroundStyle(.secondary)
+                Text("Not copied to. \(model.pitch)").font(.caption).foregroundStyle(.secondary)
             }
         }
     }

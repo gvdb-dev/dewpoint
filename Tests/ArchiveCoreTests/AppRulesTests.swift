@@ -3,8 +3,17 @@ import Testing
 @testable import ArchiveCore
 
 @Suite struct ProLimitsTests {
-    @Test func freeIsNotPro() {
+    @MainActor @Test func freeIsNotPro() {
         #expect(FreeEntitlements().isPro == false)
+    }
+
+    @MainActor @Test func freeOffersNothingToBuy() async throws {
+        let free = FreeEntitlements()
+        #expect(!free.canPurchase)
+        #expect(free.price == nil)
+        try await free.buy()
+        await free.restore()
+        #expect(!free.isPro)
     }
 
     @Test func freeGetsOneDestination() {
@@ -29,6 +38,11 @@ import Testing
 
     @Test func pitchNamesThePrice() {
         #expect(ProLimits.pitch == "That's in DewPoint Pro, one payment of US$4.99.")
+        #expect(ProLimits.pitch(price: nil) == "That's in DewPoint Pro, one payment of US$4.99.")
+    }
+
+    @Test func pitchUsesTheStorePriceWhenKnown() {
+        #expect(ProLimits.pitch(price: "4,99 €") == "That's in DewPoint Pro, one payment of 4,99 €.")
     }
 }
 

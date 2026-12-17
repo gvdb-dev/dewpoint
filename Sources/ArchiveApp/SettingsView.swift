@@ -32,14 +32,14 @@ extension AppModel {
         Binding(get: { self.settings[keyPath: path] },
                 set: { value in self.update(rebuild: rebuild) { $0[keyPath: path] = value } })
     }
-}
 
-/// The text under a button after picking: the Pro offer, or why the pick was refused.
-private func noticeText(_ result: PickResult) -> String? {
-    switch result {
-    case .needsPro: return ProLimits.pitch
-    case .refused(let reason): return reason
-    case .done, .cancelled: return nil
+    /// The text under a button after picking: the Pro offer, or why the pick was refused.
+    func notice(for result: PickResult) -> String? {
+        switch result {
+        case .needsPro: return pitch
+        case .refused(let reason): return reason
+        case .done, .cancelled: return nil
+        }
     }
 }
 
@@ -66,9 +66,9 @@ struct SourcesSection: View {
                     Text("Copy iCloud Drive")
                     Text(path).truncationMode(.middle)
                 }
-                Button("Choose iCloud Drive Again…") { driveNotice = noticeText(model.chooseDrive()) }
+                Button("Choose iCloud Drive Again…") { driveNotice = model.notice(for: model.chooseDrive()) }
             } else {
-                Button("Choose iCloud Drive…") { driveNotice = noticeText(model.chooseDrive()) }
+                Button("Choose iCloud Drive…") { driveNotice = model.notice(for: model.chooseDrive()) }
                 Text("In the window that opens, iCloud Drive is already open: click Choose.")
                     .font(.caption).foregroundStyle(.secondary)
             }
@@ -86,12 +86,14 @@ struct SourcesSection: View {
                     Button("Remove") { model.removeFolder(folder.id) }
                 }
             }
-            Button("Add a Folder…") { folderNotice = noticeText(model.addFolder()) }
+            Button("Add a Folder…") { folderNotice = model.notice(for: model.addFolder()) }
             if let folderNotice { Text(folderNotice).font(.caption).foregroundStyle(.orange) }
+            if folderNotice == model.pitch { BuyProButton(model: model) }
             if !model.isPro, !model.settings.folders.isEmpty {
                 Text("These folders aren't copied without Pro.").font(.caption).foregroundStyle(.secondary)
             }
         }
+        .onChange(of: model.isPro) { folderNotice = nil }
     }
 
     private func folderBinding(_ id: String) -> Binding<Bool> {
@@ -149,15 +151,17 @@ struct DestinationsSection: View {
                 DestinationSettingsRow(model: model, destination: destination)
             }
             Button(model.settings.destinations.isEmpty ? "Choose a Destination…" : "Add a Destination…") {
-                notice = noticeText(model.addDestination())
+                notice = model.notice(for: model.addDestination())
             }
             if let notice { Text(notice).font(.caption).foregroundStyle(.orange) }
+            if notice == model.pitch { BuyProButton(model: model) }
         } header: {
             Text("Destinations")
         } footer: {
             Text("A folder on your NAS, or any disk your Mac can mount. DewPoint never deletes anything there.")
                 .font(.caption).foregroundStyle(.secondary)
         }
+        .onChange(of: model.isPro) { notice = nil }
     }
 }
 
@@ -178,7 +182,7 @@ struct DestinationSettingsRow: View {
                     .onChange(of: editing) { _, now in
                         if !now { model.renameDestination(destination.id, to: name) }
                     }
-                Button("Choose Again…") { notice = noticeText(model.chooseDestinationAgain(destination.id)) }
+                Button("Choose Again…") { notice = model.notice(for: model.chooseDestinationAgain(destination.id)) }
                     .help("For a folder that was moved or renamed. What was copied to it still counts.")
                 Button("Remove") { confirmRemove = true }
             }
@@ -186,7 +190,7 @@ struct DestinationSettingsRow: View {
                 Text(path).font(.caption).foregroundStyle(.secondary).truncationMode(.middle)
             }
             if !model.isActive(destination), model.settings.setupDone {
-                Text("Not copied to. \(ProLimits.pitch)").font(.caption).foregroundStyle(.secondary)
+                Text("Not copied to. \(model.pitch)").font(.caption).foregroundStyle(.secondary)
             }
             if let notice { Text(notice).font(.caption).foregroundStyle(.orange) }
         }
@@ -286,11 +290,63 @@ struct GeneralSection: View {
                 Text(error).font(.caption).foregroundStyle(.red)
             }
         }
+        if model.canPurchase { ProSection(model: model) }
         Section("About") {
             Text("DewPoint copies your photos and files to your own NAS, one file at a time, newest first. Every copy is read back and checked before it counts, and checked again every 30 days. It never changes or deletes anything in your library, and never deletes anything at a destination.")
                 .font(.callout).fixedSize(horizontal: false, vertical: true)
             Text("Each destination has a SHA256SUMS file, so you can check the copy without DewPoint: shasum -a 256 -c SHA256SUMS")
                 .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+        }
+    }
+}
+
+// MARK: Pro
+
+/// Buying Pro, in a build that sells it. Apple's own sheet takes the payment.
+struct ProSection: View {
+    let model: AppModel
+    @State private var restoring = false
+    @State private var notice: String?
+
+    var body: some View {
+        Section("DewPoint Pro") {
+            if model.isPro {
+                Label("DewPoint Pro is unlocked. Thank you.", systemImage: "checkmark.seal")
+            } else {
+                Text("Copy to several destinations, and copy other folders on your Mac. One payment of \(model.proPrice ?? ProLimits.fallbackPrice).")
+                    .fixedSize(horizontal: false, vertical: true)
+                BuyProButton(model: model)
+                Button("Restore Purchases") {
+                    restoring = true
+                    Task {
+                        notice = await model.restorePurchases()
+                        restoring = false
+                    }
+                }
+                .disabled(restoring)
+                if let notice { Text(notice).font(.caption).foregroundStyle(.orange) }
+            }
+        }
+    }
+}
+
+/// "Buy DewPoint Pro", shown only where Pro can be bought and isn't yet.
+struct BuyProButton: View {
+    let model: AppModel
+    @State private var buying = false
+    @State private var failure: String?
+
+    var body: some View {
+        if model.canPurchase, !model.isPro {
+            Button("Buy DewPoint Pro, \(model.proPrice ?? ProLimits.fallbackPrice)…") {
+                buying = true
+                Task {
+                    failure = await model.buyPro()
+                    buying = false
+                }
+            }
+            .disabled(buying)
+            if let failure { Text(failure).font(.caption).foregroundStyle(.orange) }
         }
     }
 }

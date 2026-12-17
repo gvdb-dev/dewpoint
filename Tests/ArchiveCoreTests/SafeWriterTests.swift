@@ -392,7 +392,7 @@ private struct Boom: Error {}
         try Data("2".utf8).write(to: root.appendingPathComponent(name))
         try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-7200)],
                              ofItemAtPath: root.appendingPathComponent(name).path)
-        #expect(try SafeWriter(root: root).cleanupPartials() == 1)
+        #expect(try SafeWriter(root: root).cleanupPartials().removed == 1)
         #expect(fm.fileExists(atPath: root.appendingPathComponent("a.jpg").path))
         #expect(!fm.fileExists(atPath: root.appendingPathComponent(name).path))
     }

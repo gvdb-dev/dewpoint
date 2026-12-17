@@ -190,26 +190,68 @@ public enum PartialFiles {
         return now.timeIntervalSince(lastSweep) >= sweepInterval || now < lastSweep
     }
 
-    /// Removes old `.partial-<uuid>-*` regular files anywhere under `root`. Symbolic links
-    /// and directories are never followed or removed. Returns how many were removed.
-    /// With `wholeTree` false only `root` itself is looked at.
+    /// What a sweep did.
+    public struct Sweep: Equatable, Sendable {
+        public var removed: Int
+        /// False if it stopped before looking everywhere it was to look.
+        public var complete: Bool
+
+        public init(removed: Int, complete: Bool) {
+            self.removed = removed
+            self.complete = complete
+        }
+    }
+
+    /// Removes old `.partial-<uuid>-*` regular files anywhere under `root`, except in
+    /// `.versions` (DewPoint writes no temp files there). Symbolic links and directories are
+    /// never followed or removed. With `wholeTree` false only `root` itself is looked at.
+    /// Stops when `shouldStop` (asked before each directory) says so, when the root is gone
+    /// or at the first network error: a NAS going away mid-sweep is left alone.
     public static func sweep(root: URL, now: Date, wholeTree: Bool = true,
-                             failed: (String, Int32) -> Void = { _, _ in }) -> Int {
+                             shouldStop: () -> Bool = { false },
+                             failed: (String, Int32) -> Void = { _, _ in }) -> Sweep {
         var removed = 0
         var pending = [root.path]
         while let dir = pending.popLast() {
-            guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir) else { continue }
+            if shouldStop() { return Sweep(removed: removed, complete: false) }
+            var rootInfo = stat()
+            guard lstat(root.path, &rootInfo) == 0, rootInfo.st_mode & S_IFMT == S_IFDIR else {
+                return Sweep(removed: removed, complete: false)
+            }
+            let names: [String]
+            do {
+                names = try FileManager.default.contentsOfDirectory(atPath: dir)
+            } catch {
+                if SafeWriter.isNetworkLoss(error) { return Sweep(removed: removed, complete: false) }
+                continue
+            }
             for name in names {
                 let path = dir + "/" + name
                 var info = stat()
-                guard lstat(path, &info) == 0 else { continue }
-                if info.st_mode & S_IFMT == S_IFDIR { if wholeTree { pending.append(path) }; continue }
+                guard lstat(path, &info) == 0 else {
+                    if isNetworkLoss(errno) { return Sweep(removed: removed, complete: false) }
+                    continue
+                }
+                if info.st_mode & S_IFMT == S_IFDIR {
+                    if wholeTree, !(dir == root.path && name == ".versions") { pending.append(path) }
+                    continue
+                }
                 guard info.st_mode & S_IFMT == S_IFREG else { continue }
                 let modified = Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec))
                 guard isLeftover(name: name, modified: modified, now: now) else { continue }
-                if unlink(path) == 0 { removed += 1 } else { failed(path, errno) }
+                if unlink(path) == 0 {
+                    removed += 1
+                } else {
+                    let code = errno
+                    if isNetworkLoss(code) { return Sweep(removed: removed, complete: false) }
+                    failed(path, code)
+                }
             }
         }
-        return removed
+        return Sweep(removed: removed, complete: true)
+    }
+
+    private static func isNetworkLoss(_ code: Int32) -> Bool {
+        SafeWriter.isNetworkLoss(POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO))
     }
 }

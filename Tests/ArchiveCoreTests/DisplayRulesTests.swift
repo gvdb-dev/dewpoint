@@ -248,7 +248,7 @@ private extension ArchiveStatus {
         try fm.createSymbolicLink(atPath: root.appendingPathComponent(".partial-\(UUID().uuidString)-link").path,
                                   withDestinationPath: root.appendingPathComponent("IMG_5.jpg").path)
 
-        #expect(PartialFiles.sweep(root: root, now: now) == 3)
+        #expect(PartialFiles.sweep(root: root, now: now) == PartialFiles.Sweep(removed: 3, complete: true))
         #expect(!fm.fileExists(atPath: root.appendingPathComponent(old).path))
         #expect(try fm.contentsOfDirectory(atPath: root.appendingPathComponent(lookAlikeDir).path).isEmpty)
         #expect(try fm.contentsOfDirectory(atPath: root.appendingPathComponent("Photos/2026/12").path).isEmpty)
@@ -258,6 +258,52 @@ private extension ArchiveStatus {
         #expect(fm.fileExists(atPath: root.appendingPathComponent("IMG_5.jpg").path))
         #expect(fm.fileExists(atPath: root.appendingPathComponent(lookAlikeDir).path))
         #expect(fm.fileExists(atPath: root.appendingPathComponent("Photos/.dewpoint-probe-\(id)").path))
+    }
+
+    private func treeWithOldPartials() throws -> URL {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("partials-\(UUID().uuidString)")
+        for dir in ["Photos/2026/12", ".versions/Photos/2026/12", "Drive"] {
+            let url = root.appendingPathComponent("\(dir)/.partial-\(UUID().uuidString)-a.jpg")
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("x".utf8).write(to: url)
+            try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-7200)], ofItemAtPath: url.path)
+        }
+        return root
+    }
+
+    @Test func oldVersionsAreNotSwept() throws {
+        let root = try treeWithOldPartials()
+        defer { try? FileManager.default.removeItem(at: root) }
+        #expect(PartialFiles.sweep(root: root, now: now) == PartialFiles.Sweep(removed: 2, complete: true))
+        let kept = try FileManager.default.contentsOfDirectory(
+            atPath: root.appendingPathComponent(".versions/Photos/2026/12").path)
+        #expect(kept.count == 1)
+    }
+
+    @Test func sweepStopsWhenAsked() throws {
+        let root = try treeWithOldPartials()
+        defer { try? FileManager.default.removeItem(at: root) }
+        #expect(PartialFiles.sweep(root: root, now: now, shouldStop: { true })
+                == PartialFiles.Sweep(removed: 0, complete: false))
+    }
+
+    @Test func sweepStopsWhenTheRootGoes() throws {
+        let root = try treeWithOldPartials()
+        let away = root.deletingLastPathComponent().appendingPathComponent("away-\(UUID().uuidString)")
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: away)
+        }
+        let asked = Locked(0)
+        // The share is unmounted as the sweep starts.
+        let result = PartialFiles.sweep(root: root, now: now, shouldStop: {
+            if asked.update({ n -> Int in n += 1; return n }) == 1 {
+                try? FileManager.default.moveItem(at: root, to: away)
+            }
+            return false
+        })
+        #expect(result == PartialFiles.Sweep(removed: 0, complete: false))
+        #expect(asked.get() == 1)
     }
 
     @Test func namesMustParse() {

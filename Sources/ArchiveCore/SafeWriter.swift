@@ -161,10 +161,11 @@ public struct SafeWriter: Sendable {
 
     /// Removes DewPoint's own temp files (`.partial-<uuid>-<name>`, regular files, over an
     /// hour old) left behind by a crash or a dropped connection. Only call it when this app
-    /// is not writing to the destination. Returns how many were removed.
-    public func cleanupPartials(wholeTree: Bool = true) throws -> Int {
+    /// is not writing to the destination. Stops early if its task is cancelled (see
+    /// `PartialFiles.sweep`).
+    public func cleanupPartials(wholeTree: Bool = true) throws -> PartialFiles.Sweep {
         guard rootExists() else { throw WriteError.destinationGone }
-        return PartialFiles.sweep(root: root, now: now(), wholeTree: wholeTree)
+        return PartialFiles.sweep(root: root, now: now(), wholeTree: wholeTree, shouldStop: { Task.isCancelled })
     }
 
     // MARK: - Placing

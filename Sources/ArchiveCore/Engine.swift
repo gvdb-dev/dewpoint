@@ -61,6 +61,8 @@ public actor Engine {
     private var scanWaiters: [CheckedContinuation<Void, Never>] = []
     /// The scans of the current `scanAndRun`, cancelled by `stop`.
     private var scanTask: Task<Void, Never>?
+    /// The sweep for old temp files going on, off this actor; cancelled by `stop`.
+    private var sweepTask: Task<PartialFiles.Sweep, Error>?
     /// Counts `scanAndRun` calls, so a cancellation that arrives late stops only its own run.
     private var runNumber = 0
     /// A full run asked for while another run was going; done when that one finishes.
@@ -672,6 +674,7 @@ public actor Engine {
     public func stop() {
         stopRequested = true
         scanTask?.cancel()
+        sweepTask?.cancel()
         wakeCopying()
     }
 
@@ -722,11 +725,17 @@ public actor Engine {
         let writer = makeWriter(root: root)
 
         do {
-            // Before any copy begins: runs are serial, so none of this app's writes is in flight.
-            // The whole tree is walked once per launch and then daily; otherwise only the root.
+            // Before any copy begins: runs are serial, so none of this app's writes is in flight,
+            // and the copying below waits for it. The whole tree is walked once per launch and
+            // then daily; otherwise only the root. It runs off this actor, so a walk of a big
+            // archive doesn't hold up the statuses or `stop`.
             let whole = PartialFiles.sweepDue(lastSweep: lastPartialSweeps[destination.id], now: now())
-            let removed = try writer.cleanupPartials(wholeTree: whole)
-            if whole { lastPartialSweeps[destination.id] = now() }
+            let sweep = Task.detached(priority: .utility) { try writer.cleanupPartials(wholeTree: whole) }
+            sweepTask = sweep
+            defer { sweepTask = nil }
+            let result = try await sweep.value
+            if whole, result.complete { lastPartialSweeps[destination.id] = now() }
+            let removed = result.removed
             if removed > 0 {
                 log?("\(destination.name): removed \(removed) old temp file\(removed == 1 ? "" : "s") left from earlier copies")
             }

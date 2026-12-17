@@ -28,7 +28,7 @@ enum DemoShots {
         let sources = await capture(Form { SourcesSection(model: model) }.formStyle(.grouped).frame(width: 560))
         let schedule = await capture(Form { ScheduleSection(model: model) }.formStyle(.grouped).frame(width: 560))
         model.showProblems(for: DemoState.synology)
-        let problems = await capture(ProblemsView(model: model).frame(width: 560, height: 240))
+        let problems = await capture(ProblemsView(model: model).frame(width: 560, height: 300))
 
         save(SideScene(title: "Every copy checked",
                        subtitle: "Your iCloud photos and files, copied to your own NAS. Each copy is read back and its SHA-256 matched before it counts.",

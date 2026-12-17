@@ -74,24 +74,13 @@ private struct Rig {
         source = FakeSource(items: items)
         resolver = FakeResolver(.success(root))
         disk = FakeDisk(free)
-        sources = [source] + extra
-        engine = Engine(ledger: ledger, sources: sources, destinations: [destination],
+        engine = Engine(ledger: ledger, sources: [source] + extra, destinations: [destination],
                         resolver: resolver, disk: disk, now: { [clock] in clock.get() },
                         fileExists: { [statFails] url in
                             if statFails.get() { throw POSIXError(.ETIMEDOUT) }
                             return try Engine.fileExists(url)
                         },
                         log: { [logged] line in logged.update { $0.append(line) } })
-    }
-
-    let sources: [any Source]
-
-    /// A new engine on the same ledger, sources and share, for which the destination is
-    /// checked but not copied to (as after Pro is refunded).
-    func lockedEngine() -> Engine {
-        Engine(ledger: ledger, sources: sources, destinations: [destination], checkOnly: [destination.id],
-               resolver: resolver, disk: disk, now: { [clock] in clock.get() },
-               log: { [logged] line in logged.update { $0.append(line) } })
     }
 
     func exists(_ relativePath: String) -> Bool {
@@ -1039,73 +1028,60 @@ private struct Rig {
         ])
     }
 
-    // MARK: A destination checked but not copied to (without Pro)
+    // MARK: Without Pro, destinations beyond the free one are left alone
 
-    @Test func lockedDestinationIsStillAudited() async throws {
-        let rig = try Rig(items: threeItems())
-        defer { rig.cleanUp() }
-        await rig.engine.scanAll()
-        await rig.engine.runOnce(full: false)
-        let locked = rig.lockedEngine()
+    @Test func lockedDestinationIsNotInTheEngine() async throws {
+        let roots = try ["A", "B"].map { name -> URL in
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("engine-\(name)-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            return url
+        }
+        defer { roots.forEach { try? FileManager.default.removeItem(at: $0) } }
+        let destinations = [Destination(id: "A", name: "Synology", bookmark: Data()),
+                            Destination(id: "B", name: "Backup Disk", bookmark: Data())]
+        let ledger = try Ledger(url: URL(fileURLWithPath: ":memory:"))
+        let source = FakeSource(items: threeItems())
+        let clock = Locked(t0)
+        let asked = Locked<[DestinationID]>([])
+        let resolver = ClosureByID { id in
+            asked.update { $0.append(id) }
+            return .success(roots[id == "A" ? 0 : 1])
+        }
+        func engine(isPro: Bool) -> Engine {
+            Engine(ledger: ledger, sources: [source],
+                   destinations: ProLimits.usableDestinations(destinations, isPro: isPro),
+                   resolver: resolver, disk: FakeDisk(100 * gb), now: { clock.get() })
+        }
 
-        // A month later, one file has gone bad on the NAS.
-        try flipFirstByte(rig.root.appendingPathComponent(path(threeItems()[0])))
-        rig.clock.set(t0.addingTimeInterval(31 * 86_400))
-        await locked.scanAll()
-        #expect(await locked.reports[rig.destination.id]?.auditDue == 3)
-        await locked.runOnce(full: false)
-        // Every copy checked, the bad one found, and nothing copied again.
-        #expect(await locked.reports[rig.destination.id]?.auditDue == 0)
-        #expect(rig.logged.get().contains("Checked 3 copies at Synology: 1 bad, 0 unreadable"))
-        #expect(rig.logged.get().contains("Bad copy at Synology, not copied again without Pro: \(path(threeItems()[0]))"))
-        #expect(rig.source.exported.get() == ["a", "b", "c"])
-        #expect(try rig.ledger.stats(for: rig.destination.id).pending == 1)
-    }
+        // With Pro, both get every copy and a SHA256SUMS.
+        let pro = engine(isPro: true)
+        await pro.scanAll()
+        await pro.runOnce(full: false)
+        let sumsB = roots[1].appendingPathComponent("SHA256SUMS")
+        #expect(threeItems().allSatisfy { FileManager.default.fileExists(atPath: roots[1].appendingPathComponent(path($0)).path) })
+        #expect(FileManager.default.fileExists(atPath: sumsB.path))
 
-    @Test func lockedDestinationGetsNoNewCopies() async throws {
-        let rig = try Rig(items: threeItems())
-        defer { rig.cleanUp() }
-        await rig.engine.scanAll()
-        await rig.engine.runOnce(full: false)
-        let locked = rig.lockedEngine()
-
+        // Pro is refunded. A month later something new waits, a copy on B has gone bad and
+        // B's SHA256SUMS was deleted by hand: B is neither copied to, checked nor rewritten.
+        let free = engine(isPro: false)
+        asked.set([])
         let e = item("e", daysOld: 0)
-        rig.source.items.update { $0.append(e) }
-        rig.clock.set(t0.addingTimeInterval(60))
-        await locked.scanAndRun(full: false)
-        #expect(rig.source.exported.get() == ["a", "b", "c"])
-        #expect(!rig.exists(path(e)))
-        #expect(try rig.ledger.stats(for: rig.destination.id).pending == 1)
-        // Still there and checked: it is seen, and what was copied stays.
-        #expect(await locked.lastSeen[rig.destination.id] == t0.addingTimeInterval(60))
-        #expect(threeItems().allSatisfy { rig.exists(path($0)) })
-    }
+        source.items.update { $0.append(e) }
+        try flipFirstByte(roots[1].appendingPathComponent(path(threeItems()[0])))
+        try FileManager.default.removeItem(at: sumsB)
+        clock.set(t0.addingTimeInterval(31 * 86_400))
+        await free.scanAndRun(full: true)
 
-    @Test func lockedDestinationChecksumsStayCurrent() async throws {
-        let rig = try Rig(items: threeItems())
-        defer { rig.cleanUp() }
-        await rig.engine.scanAll()
-        await rig.engine.runOnce(full: false)
-        let sums = rig.root.appendingPathComponent("SHA256SUMS")
-        let written = try String(contentsOf: sums, encoding: .utf8)
-        #expect(written.split(separator: "\n").count == 3)
-        let locked = rig.lockedEngine()
-
-        // Something new waits that is never copied here, yet the lists are still kept:
-        // SHA256SUMS deleted by hand is written again, listing every copy that is there.
-        rig.source.items.update { $0.append(item("e", daysOld: 0)) }
-        rig.clock.set(t0.addingTimeInterval(60))
-        try FileManager.default.removeItem(at: sums)
-        await locked.scanAndRun(full: false)
-        #expect(try String(contentsOf: sums, encoding: .utf8) == written)
-        #expect(await locked.reports[rig.destination.id]?.checksumsError == nil)
-
-        // Changed by hand, it is kept as an old version and written again.
-        try Data("edited\n".utf8).write(to: sums)
-        await locked.runOnce(full: false)
-        #expect(try String(contentsOf: sums, encoding: .utf8) == written)
-        #expect(rig.exists(".versions/SHA256SUMS"))
-        #expect(rig.source.exported.get() == ["a", "b", "c"])
+        #expect(asked.get().allSatisfy { $0 == "A" })
+        #expect(FileManager.default.fileExists(atPath: roots[0].appendingPathComponent(path(e)).path))
+        #expect(!FileManager.default.fileExists(atPath: roots[1].appendingPathComponent(path(e)).path))
+        #expect(!FileManager.default.fileExists(atPath: sumsB.path))
+        #expect(await free.statuses["B"] == nil)
+        #expect(await free.reports["B"] == nil)
+        #expect(await free.lastSeen["B"] == nil)
+        #expect(try ledger.problems(for: "B").isEmpty)
+        #expect(await free.reports["A"]?.auditDue == 0)
     }
 
     @Test func dueFilesAuditedWhenCaughtUp() async throws {

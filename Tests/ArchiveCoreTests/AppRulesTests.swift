@@ -36,11 +36,11 @@ import Testing
         #expect(ProLimits.usableFolders(["x", "y"], isPro: true) == ["x", "y"])
     }
 
-    @Test func destinationsBeyondTheFreeOneAreCheckedOnlyWithoutPro() {
+    @Test func destinationsBeyondTheFreeOneAreLockedWithoutPro() {
         #expect(ProLimits.lockedDestinations(["a", "b", "c"], isPro: false) == ["b", "c"])
         #expect(ProLimits.lockedDestinations(["a", "b", "c"], isPro: true).isEmpty)
         #expect(ProLimits.lockedDestinations(["a"], isPro: false).isEmpty)
-        #expect(ProLimits.lockedDestination == "Copying here needs DewPoint Pro. Files already here are still checked.")
+        #expect(ProLimits.lockedDestination == "Copying here needs DewPoint Pro.")
     }
 
     @Test func pitchNamesThePrice() {

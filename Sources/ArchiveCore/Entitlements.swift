@@ -50,7 +50,7 @@ public enum ProLimits {
     public static let fallbackPrice = "US$4.99"
     public static let pitch = pitch(price: nil)
     /// Beside a destination beyond the free one, when Pro isn't unlocked.
-    public static let lockedDestination = "Copying here needs DewPoint Pro. Files already here are still checked."
+    public static let lockedDestination = "Copying here needs DewPoint Pro."
     public static let waitingForApproval = "Waiting for approval. Pro unlocks when it's approved."
     public static let purchaseFailed = "The purchase didn't go through. Nothing was charged."
     public static let purchaseUnverified = "The App Store couldn't confirm the purchase. If you were charged, Restore Purchases unlocks Pro once it is confirmed."
@@ -78,8 +78,8 @@ public enum ProLimits {
         isPro ? all : Array(all.prefix(1))
     }
 
-    /// The destinations not copied to without Pro: still checked (looked for, audited, their
-    /// lists kept current), so losing Pro never stops checking what is already there.
+    /// The destinations beyond the free one, without Pro (say after a refund): left alone
+    /// entirely. Nothing is copied there, and they aren't looked for, checked or reminded of.
     public static func lockedDestinations<T>(_ all: [T], isPro: Bool) -> [T] {
         isPro ? [] : Array(all.dropFirst())
     }

@@ -136,12 +136,6 @@ final class AppModel {
         settings.setupDone ? ProLimits.usableDestinations(settings.destinations, isPro: isPro) : []
     }
 
-    /// Every destination the engine looks after: those copied to, and without Pro the
-    /// others too, checked but not copied to.
-    var checkedDestinations: [Destination] {
-        settings.setupDone ? settings.destinations : []
-    }
-
     func isActive(_ destination: Destination) -> Bool {
         activeDestinations.contains { $0.id == destination.id }
     }
@@ -165,13 +159,10 @@ final class AppModel {
     var overallState: OverallState {
         guard settings.setupDone else { return .notSetUp }
         let active = activeDestinations
-        let locked = checkedDestinations.filter { !isActive($0) }
-        func hasProblems(_ d: Destination) -> Bool {
+        let hasProblems = active.contains { d in
             (activeProblemCounts[d.id] ?? 0) > 0 || reports[d.id]?.checksumsError != nil
         }
-        return StatusWords.overall(active.map(displayStatus(for:)), hasProblems: active.contains(where: hasProblems),
-                                   locked: locked.map(displayStatus(for:)),
-                                   lockedHasProblems: locked.contains(where: hasProblems))
+        return StatusWords.overall(active.map(displayStatus(for:)), hasProblems: hasProblems)
     }
 
     #if DEBUG
@@ -285,13 +276,12 @@ final class AppModel {
         await notifyAttention()
     }
 
-    /// Counts the problems that weigh on the menu bar icon: those from sources still copied,
-    /// at every destination (one only checked without Pro too).
+    /// Counts the problems that weigh on the menu bar icon: those from sources still copied.
     private func refreshActiveProblems() async {
         guard let ledger else { return }
         let scopes = Set(settings.activeScopes(isPro: isPro))
         var counts: [DestinationID: Int] = [:]
-        for destination in checkedDestinations {
+        for destination in activeDestinations {
             let id = destination.id
             let byScope = await Task.detached { (try? ledger.problemCountsByScope(for: id)) ?? [:] }.value
             counts[id] = byScope.filter { scopes.contains($0.key) }.values.reduce(0, +)
@@ -302,7 +292,7 @@ final class AppModel {
     /// A run finds out whether each destination is there sooner than the minute's check
     /// (which waits while a run goes), so its statuses update the presence shown.
     private func syncPresence() {
-        for destination in checkedDestinations {
+        for destination in activeDestinations {
             guard let found = DisplayRules.presence(from: statuses[destination.id]),
                   presence[destination.id] != found else { continue }
             if presence[destination.id] != nil { log.write("\(destination.name): \(Self.describe(found))") }
@@ -317,7 +307,7 @@ final class AppModel {
         }
         let finished = Date()
         let engineSeen = await engine.lastSeen
-        for destination in checkedDestinations
+        for destination in activeDestinations
         where completed && DisplayRules.reached(lastSeen: engineSeen[destination.id], runStarted: started) {
             settings.lastChecked[destination.id] = finished
         }
@@ -371,7 +361,7 @@ final class AppModel {
     private func checkPresence(forceRun: Bool) async {
         guard settings.setupDone, engine != nil else { return }
         var appeared = false
-        for destination in checkedDestinations {
+        for destination in activeDestinations {
             let id = destination.id
             guard forceRun || DisplayRules.checkDue(presence: presence[id], lastCheck: lastChecks[id], now: Date()) else {
                 continue
@@ -398,7 +388,7 @@ final class AppModel {
         await notifyAttention()
         await checkReminders()
 
-        let anyPresent = checkedDestinations.contains { presence[$0.id] == .present }
+        let anyPresent = activeDestinations.contains { presence[$0.id] == .present }
         if forceRun {
             startRun(full: false, reason: "Run now")
         } else if DisplayRules.shouldStartRun(schedule: settings.schedule, appeared: appeared, anyPresent: anyPresent,
@@ -410,7 +400,7 @@ final class AppModel {
     /// A presence check that had timed out ended present (a slow remount): look again now,
     /// not at the next tick. The resolver hands back the answer it already has.
     private func destinationAnsweredLate(_ id: DestinationID) {
-        guard settings.setupDone, engine != nil, checkedDestinations.contains(where: { $0.id == id }) else { return }
+        guard settings.setupDone, engine != nil, activeDestinations.contains(where: { $0.id == id }) else { return }
         lastChecks[id] = nil
         enqueue { [weak self] in await self?.checkPresence(forceRun: false) }
     }
@@ -431,15 +421,16 @@ final class AppModel {
         if let last = lastReminderCheck, now.timeIntervalSince(last) < Self.reminderCheckInterval { return }
         lastReminderCheck = now
         guard let ledger else { return }
-        for destination in checkedDestinations where presence[destination.id] != .present {
+        let present = Set(presence.filter { $0.value == .present }.keys)
+        for destination in Reminders.candidates(settings.setupDone ? settings.destinations : [], isPro: isPro,
+                                                present: present) {
             let id = destination.id
             guard let stats = await Task.detached(operation: { try? ledger.stats(for: id) }).value else { continue }
             let firstAdded = settings.destinationsAdded[id] ?? now
             if let reminder = Reminders.due(lastSeen: settings.lastSeen[id], firstAdded: firstAdded, clock: awake,
                                             days: settings.reminderDays, now: now, pending: stats,
                                             destinationName: destination.name,
-                                            lastReminded: settings.lastReminded[id],
-                                            checkOnly: !isActive(destination)) {
+                                            lastReminded: settings.lastReminded[id]) {
                 settings.lastReminded[id] = now
                 save()
                 await notify(reminder.text)
@@ -450,7 +441,7 @@ final class AppModel {
     /// A notification for each attention text not notified before (see `AttentionNotices`).
     private func notifyAttention() async {
         var shown: [DestinationID: ArchiveStatus?] = [:]
-        for destination in checkedDestinations { shown[destination.id] = displayStatus(for: destination) }
+        for destination in activeDestinations { shown[destination.id] = displayStatus(for: destination) }
         let texts = notices.update(shown, destinations: Set(settings.destinations.map(\.id)))
         for text in texts {
             await notify(text, title: "DewPoint needs attention")
@@ -502,12 +493,11 @@ final class AppModel {
         let sources = sourceAccess.makeSources(settings, isPro: isPro) { [weak self] id, data in
             Task { @MainActor in self?.renewSourceBookmark(id, data) }
         }
-        let destinations = checkedDestinations
+        let destinations = activeDestinations
         let locked = ProLimits.lockedDestinations(settings.destinations, isPro: isPro)
         resolver.keepOnly(Set(destinations.map(\.id)))
         let log = log
-        let engine = Engine(ledger: ledger, sources: sources, destinations: destinations,
-                            checkOnly: Set(locked.map(\.id)), resolver: resolver,
+        let engine = Engine(ledger: ledger, sources: sources, destinations: destinations, resolver: resolver,
                             disk: SystemDisk(), floor: settings.diskFloorBytes,
                             log: { line in log.write(line) })
         self.engine = engine
@@ -522,7 +512,7 @@ final class AppModel {
                   + "\(activeDestinations.map(\.name).joined(separator: ", ")); \(settings.schedule), "
                   + "reminder after \(settings.reminderDays) days, pause below \(settings.diskFloorGB) GB free"
                   + (inactive.isEmpty ? "" : "; not copying \(inactive.joined(separator: ", "))")
-                  + (locked.isEmpty ? "" : "; checking only, without Pro: \(locked.map(\.name).joined(separator: ", "))"))
+                  + (locked.isEmpty ? "" : "; left alone without Pro: \(locked.map(\.name).joined(separator: ", "))"))
         enqueue { [weak self] in await self?.checkPresence(forceRun: false) }
         if let full = rerunAfterRebuild {
             rerunAfterRebuild = nil

@@ -16,7 +16,7 @@ field below is within its limit (counted when written, 17 Dec 2026).
 | Price | Free, with DewPoint Pro as an in-app purchase |
 | Content rights | Uses no third-party content |
 | Age rating | 4+ (answer "None" to every question) |
-| Copyright | 2026 gvdb |
+| Copyright | © 2026 gvdb |
 
 Other subtitles, if that one reads badly: "Photos and files to your NAS" (28), "Your photos, checked on a NAS"
 (29). "iCloud" stays out of the name and subtitle (Apple's trademark).

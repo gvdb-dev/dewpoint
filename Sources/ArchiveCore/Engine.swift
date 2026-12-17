@@ -31,10 +31,6 @@ public actor Engine {
     private let ledger: Ledger
     private let sources: [any Source]
     private let destinations: [Destination]
-    /// Destinations that are checked but never copied to (beyond what the free app allows,
-    /// say after a refund): looked for, their copies audited, and their SHA256SUMS and album
-    /// lists kept current, but nothing new is copied there.
-    private let checkOnly: Set<DestinationID>
     private let resolver: any DestinationResolver
     private let disk: any DiskSpace
     private let floor: Int64
@@ -107,9 +103,7 @@ public actor Engine {
     /// `fileExists` is used by the full re-check: it returns false only when the file is
     /// plainly missing and throws for anything else (such as a network timeout). `log` is
     /// handed a line of English for each status change, copy, failed check and audit.
-    /// `checkOnly` are destinations that are checked but never copied to.
     public init(ledger: Ledger, sources: [any Source], destinations: [Destination],
-                checkOnly: Set<DestinationID> = [],
                 resolver: any DestinationResolver, disk: any DiskSpace,
                 floor: Int64 = 20_000_000_000,
                 now: @escaping @Sendable () -> Date = Date.init,
@@ -118,7 +112,6 @@ public actor Engine {
         self.ledger = ledger
         self.sources = sources
         self.destinations = destinations
-        self.checkOnly = checkOnly
         self.resolver = resolver
         self.disk = disk
         self.floor = floor
@@ -499,7 +492,7 @@ public actor Engine {
                 log?("Checked \(result.checked) \(result.checked == 1 ? "copy" : "copies") at \(destination.name): "
                      + "\(result.bad.count) bad, \(result.unreadable.count) unreadable")
             }
-            for path in result.bad { log?("Bad copy at \(destination.name)\(copiedAgain(destination.id)): \(path)") }
+            for path in result.bad { log?("Bad copy at \(destination.name), copying it again: \(path)") }
             for path in result.unreadable { log?("Couldn't read the copy at \(destination.name) to check it: \(path)") }
         } catch WriteError.cachingUnsupported {
             publish(Self.cachingUnsupportedStatus(destination), for: destination.id)
@@ -714,8 +707,6 @@ public actor Engine {
             return .waiting(lastSeen: lastSeen[destination.id])
         }
 
-        if checkOnly.contains(destination.id) { return await checkedOnly(destination) }
-
         progress[destination.id] = nil
         var skipped: Set<ItemKey> = []
         var failuresInARow = 0
@@ -789,20 +780,6 @@ public actor Engine {
             return .caughtUp(lastCopy: (try? ledger.lastCopy(for: destination.id)) ?? nil)
         }
         return copyingStatus(for: destination.id)
-    }
-
-    /// For a destination that is checked but not copied to: once the scans are done, it
-    /// counts as caught up, so `finish` writes its lists and audits its copies. Nothing is
-    /// copied; what is pending for it stays pending.
-    private func checkedOnly(_ destination: Destination) async -> ArchiveStatus {
-        while !scanningSources.isEmpty, !halted { await waitForScans() }
-        if halted { return copyingStatus(for: destination.id) }
-        return .caughtUp(lastCopy: (try? ledger.lastCopy(for: destination.id)) ?? nil)
-    }
-
-    /// How a log line about a bad or missing copy ends.
-    private func copiedAgain(_ destination: DestinationID) -> String {
-        checkOnly.contains(destination) ? ", not copied again without Pro" : ", copying it again"
     }
 
     /// Copies one item. It stays pending unless the copy fully succeeds. A copy that reads
@@ -957,7 +934,7 @@ public actor Engine {
                 for path in missing {
                     try? ledger.markAudited(relativePath: path, for: destination.id, ok: false,
                                             reason: Auditor.missingReason, at: now())
-                    log?("Missing at \(destination.name)\(copiedAgain(destination.id)): \(path)")
+                    log?("Missing at \(destination.name), copying it again: \(path)")
                 }
             }
             start += Self.checkChunk

@@ -141,6 +141,13 @@ final class FakeResolver: DestinationResolver, @unchecked Sendable {
     func resolve(_ d: Destination) async -> Result<URL, DestinationProblem> { result.get() }
 }
 
+/// Resolves each destination by its id, through `body`.
+struct ClosureByID: DestinationResolver {
+    let body: @Sendable (DestinationID) -> Result<URL, DestinationProblem>
+    init(_ body: @escaping @Sendable (DestinationID) -> Result<URL, DestinationProblem>) { self.body = body }
+    func resolve(_ d: Destination) async -> Result<URL, DestinationProblem> { body(d.id) }
+}
+
 struct ClosureResolver: DestinationResolver {
     let body: @Sendable () -> Result<URL, DestinationProblem>
     init(_ body: @escaping @Sendable () -> Result<URL, DestinationProblem>) { self.body = body }

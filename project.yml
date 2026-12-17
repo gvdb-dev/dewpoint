@@ -28,6 +28,9 @@ targets:
       - path: Sources/ArchiveApp
       # The app icon, drawn by Scripts/make-icon.swift.
       - path: Resources/Assets.xcassets
+      # What the app collects (nothing) and why it reads disk space, file dates and defaults.
+      - path: Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
     dependencies:
       - package: DewPoint
         product: ArchiveCore
@@ -41,7 +44,7 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSApplicationCategoryType: public.app-category.utilities
         LSUIElement: true
-        NSHumanReadableCopyright: "© 2026 Guy van den Berg"
+        NSHumanReadableCopyright: "© 2026 gvdb"
         ITSAppUsesNonExemptEncryption: false
         NSPhotoLibraryUsageDescription: "DewPoint copies your photo originals to your own NAS. It never changes or deletes anything in your library."
     entitlements:
@@ -50,7 +53,6 @@ targets:
         com.apple.security.app-sandbox: true
         com.apple.security.files.bookmarks.app-scope: true
         com.apple.security.files.user-selected.read-write: true
-        com.apple.security.network.client: true
         com.apple.security.personal-information.photos-library: true
     settings:
       base:

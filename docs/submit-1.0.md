@@ -4,10 +4,11 @@ The App Store build is the open app plus Pro, made from the private repository
 (`internal/Pro/project.yml`). The listing text is in `AppStore/listing.md` and the
 screenshots in `AppStore/Screenshots` (`Scripts/make-screenshots.sh`).
 
-0. **Privacy manifest.** Not in the app yet. It reads free disk space (`SystemDisk`) and file
-   dates (`contentModificationDate`, `stat`), which are "required reason" APIs: without a
-   `PrivacyInfo.xcprivacy` that gives the reasons, App Store Connect refuses the upload. Add one,
-   as Market Bell's, to the app target in both `project.yml` files, before archiving.
+0. **Privacy manifest: done.** `Resources/PrivacyInfo.xcprivacy` is in the app target of both
+   builds: no tracking, no data collected, and the reasons for the "required reason" APIs the app
+   uses: disk space E174.1 (free space, to pause before the Mac runs low), file timestamps 3B52.1
+   (files in folders the user picked) and C617.1 (the app's own log in its container), user
+   defaults CA92.1 (its own). If App Store Connect emails about a missing reason, add it there.
 1. **Site pages live.** These must open before App Review looks:
    https://gvdb.dev/apps/dewpoint/, `/support/` and `/privacy/`.
 2. **In-app purchase.** App Store Connect › DewPoint › Monetization › In-App Purchases:
@@ -34,6 +35,9 @@ screenshots in `AppStore/Screenshots` (`Scripts/make-screenshots.sh`).
   (CryptoKit) to check copies; it encrypts nothing and talks to no server.
   `ITSAppUsesNonExemptEncryption` is already `NO` in the Info.plist, so App Store Connect asks nothing.
 - **Sign-in:** none needed. No account.
+- **Network:** the app has no network entitlement (`com.apple.security.network.client` was taken
+  out: it makes no network calls of its own). A NAS is reached through a volume macOS has mounted,
+  and StoreKit works without it.
 - **Content rights:** no third-party content.
 - **Review notes:** in `AppStore/listing.md`. The key point: no NAS is needed. Any folder works as
   a destination, on an external disk or on the Mac itself, as long as it isn't inside iCloud

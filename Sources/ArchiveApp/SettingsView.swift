@@ -82,7 +82,8 @@ struct SourcesSection: View {
         }
         Section("Other Folders") {
             ForEach(model.settings.folders) { folder in
-                HStack {
+                // On the first line's baseline, so Remove sits level with the switch.
+                HStack(alignment: .firstTextBaseline) {
                     Toggle(isOn: folderBinding(folder.id)) {
                         Text(folder.name)
                         Text(model.settings.pickedPaths[folder.id] ?? "").truncationMode(.middle)

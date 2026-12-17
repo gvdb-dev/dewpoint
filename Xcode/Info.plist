@@ -27,7 +27,7 @@
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
-	<string>© 2026 Guy van den Berg</string>
+	<string>© 2026 gvdb</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>DewPoint copies your photo originals to your own NAS. It never changes or deletes anything in your library.</string>
 </dict>

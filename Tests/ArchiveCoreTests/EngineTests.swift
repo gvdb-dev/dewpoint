@@ -929,6 +929,43 @@ private struct Rig {
         #expect(!rig.exists(path(b)))
     }
 
+    @Test func fullChecksDoneAreOnlyThoseAskedForAndOnlyThisRun() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        // An ordinary full run is not a check anyone asked this engine for.
+        await rig.engine.runOnce(full: true)
+        #expect(await rig.engine.fullChecksDone.isEmpty)
+
+        let engine = Engine(ledger: rig.ledger, sources: [rig.source], destinations: [rig.destination],
+                            resolver: rig.resolver, disk: rig.disk, now: { t0 }, fullCheck: [rig.destination.id])
+        await engine.runOnce(full: false)
+        #expect(await engine.fullChecksDone == [rig.destination.id])
+        await engine.runOnce(full: true)
+        #expect(await engine.fullChecksDone.isEmpty)
+    }
+
+    @Test func topFolderThatCantBeCheckedCutsTheCheckShort() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        try FileManager.default.removeItem(at: rig.root.appendingPathComponent(path(threeItems()[0])))
+        // The top folder can't be looked at (a timeout): not the same as missing.
+        let root = rig.root
+        let engine = Engine(ledger: rig.ledger, sources: [rig.source], destinations: [rig.destination],
+                            resolver: rig.resolver, disk: rig.disk, now: { t0 }, fullCheck: [rig.destination.id],
+                            fileExists: { url in
+                                if url.path == root.appendingPathComponent("Photos").path { throw POSIXError(.ETIMEDOUT) }
+                                return try Engine.fileExists(url)
+                            },
+                            log: { [logged = rig.logged] line in logged.update { $0.append(line) } })
+        await engine.runOnce(full: false)
+        #expect(try rig.ledger.stats(for: rig.destination.id).pending == 0)
+        #expect(!rig.logged.get().contains { $0.contains("is missing") || $0.contains("copying it again") })
+        #expect(await engine.fullChecksDone.isEmpty)
+    }
+
     @Test func fullCheckOfADestinationChosenAgainWaitsForIt() async throws {
         let rig = try Rig(items: threeItems())
         defer { rig.cleanUp() }

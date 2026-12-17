@@ -60,8 +60,11 @@ public struct AppSettings: Codable, Sendable {
         fullCheckDue.insert(id)
     }
 
-    /// A run checked every copy at these destinations.
-    public mutating func fullChecksDone(_ ids: Set<DestinationID>) {
+    /// A run checked every copy at these destinations. Only a run of the engine built from
+    /// the settings as they are now counts: one that started before a destination was chosen
+    /// again checked the folder as it was then.
+    public mutating func fullChecksDone(_ ids: Set<DestinationID>, byCurrentEngine: Bool) {
+        guard byCurrentEngine else { return }
         fullCheckDue.subtract(ids)
     }
 

@@ -85,7 +85,7 @@ public actor Engine {
     /// Destinations whose every copy is checked in the next run that reaches them, as in a
     /// full run (one chosen again).
     private var fullChecksDue: Set<DestinationID>
-    /// Destinations whose every copy a run of this engine has checked (see `fullCheck`).
+    /// Destinations given in `fullCheck` whose every copy the latest run checked.
     public private(set) var fullChecksDone: Set<DestinationID> = []
 
     private enum Outcome {
@@ -418,6 +418,7 @@ public actor Engine {
         }
         running = true
         stopRequested = false
+        fullChecksDone = []
         defer { running = false }
 
         var full = full || fullRequested
@@ -769,8 +770,7 @@ public actor Engine {
             case .gone:
                 return .waiting(lastSeen: lastSeen[destination.id])
             case .done:
-                fullChecksDue.remove(destination.id)
-                fullChecksDone.insert(destination.id)
+                if fullChecksDue.remove(destination.id) != nil { fullChecksDone.insert(destination.id) }
             case .cutShort:
                 break
             }
@@ -1038,7 +1038,14 @@ public actor Engine {
                 }
                 let tops = Set(missing.compactMap { $0.split(separator: "/").first.map(String.init) })
                 for top in tops.sorted() where topsLookedAt.insert(top).inserted {
-                    guard (try? fileExists(root.appendingPathComponent(top))) != true else { continue }
+                    // Only a plain "not there" is missing; anything else cuts the check short.
+                    let there: Bool
+                    do {
+                        there = try fileExists(root.appendingPathComponent(top))
+                    } catch {
+                        return await destinationStillThere(destination) ? .cutShort : .gone
+                    }
+                    if there { continue }
                     guard await destinationStillThere(destination) else { return .gone }
                     log?("\(destination.name): \(top) is missing, copying it again")
                 }

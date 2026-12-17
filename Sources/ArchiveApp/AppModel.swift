@@ -330,7 +330,7 @@ final class AppModel {
         where completed && DisplayRules.reached(lastSeen: engineSeen[destination.id], runStarted: started) {
             settings.lastChecked[destination.id] = finished
         }
-        settings.fullChecksDone(await engine.fullChecksDone)
+        settings.fullChecksDone(await engine.fullChecksDone, byCurrentEngine: self.engine === engine && !rebuildPending)
         save()
         await refreshActiveProblems()
         guard let ledger else { return }

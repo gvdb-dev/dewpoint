@@ -284,9 +284,18 @@ import Testing
         #expect(settings.fullCheckDue == ["D"])
         let back = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
         #expect(back.fullCheckDue == ["D"])
-        // Done once a run has checked every copy there.
-        settings.fullChecksDone(["D"])
+        // Done once a run of the current engine has checked every copy there.
+        settings.fullChecksDone(["D"], byCurrentEngine: true)
         #expect(settings.fullCheckDue.isEmpty)
+    }
+
+    @Test func chosenAgainDuringARunOfAnEngineThatAlreadyCheckedItKeepsItsFullCheck() {
+        var settings = AppSettings()
+        settings.destinations = [Destination(id: "D", name: "Synology", bookmark: Data([1]))]
+        // Chosen again while engine A runs; A's own check of D says nothing about the new folder.
+        settings.destinationChosenAgain("D", bookmark: Data([9]), path: "/Volumes/New")
+        settings.fullChecksDone(["D"], byCurrentEngine: false)
+        #expect(settings.fullCheckDue == ["D"])
     }
 
     @Test func driveNotChosenIsNotActive() {

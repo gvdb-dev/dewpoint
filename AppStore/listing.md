@@ -35,13 +35,7 @@ Keep your own copy of your iCloud photos and files on a NAS you own. Every copy 
 
 ## Keywords [100]
 
-icloud backup,Synology,QNAP,archive,checksum,SHA256,verify,originals,external drive,export,copy
-
-95 of 100. "NAS" and "photo" are left out: words in the name are already searched. "icloud
-backup" names Apple's service only to say what the app backs up, as the description does; if
-App Review objects to the trademark, use "cloud photos" there instead. "Time Machine" is left
-out (Apple's product name). Synology and QNAP are the NAS makers people search by; the app
-works with any NAS, so naming them describes compatibility.
+icloud backup,Synology,QNAP,archive,checksum,SHA256,verify,originals,external drive,export,DSM
 
 ## Description [4000]
 
@@ -78,10 +72,6 @@ DewPoint is free for your Photos and iCloud Drive to one destination. DewPoint P
 
 PRIVATE
 No account, no tracking, no ads. Nothing leaves your Mac except to the folders you choose. The code of the free app is open on GitHub.
-
-<!-- Not part of the description: the GitHub sentence above stays only if the repo is public
-     before submitting (internal/docs/before-public.md done, owner's go-ahead); otherwise
-     remove it. See docs/submit-1.0.md step 5. -->
 
 ## What's New (1.0)
 
@@ -134,3 +124,12 @@ demo mode (made-up destinations, counts and file names):
 4. `4-problems.png`: the Problems window, one copy that failed its check.
 
 The demo shows Pro (two destinations and the Scans folder); the description says what is Pro.
+
+## Notes, not for pasting
+
+- Keywords: 94 of 100. "NAS" and "photo" are left out: words in the name are already searched. "icloud
+backup" names Apple's service only to say what the app backs up, as the description does; if
+App Review objects to the trademark, use "cloud photos" there instead. "Time Machine" is left
+out (Apple's product name). Synology and QNAP are the NAS makers people search by; the app
+works with any NAS, so naming them describes compatibility. "DSM" (Synology's system) replaces "copy", which the subtitle already has.
+- The description's last sentence ("The code of the free app is open on GitHub.") stays only if the repo is public before submitting (internal/docs/before-public.md done, owner's go-ahead); otherwise remove it. See docs/submit-1.0.md step 5.

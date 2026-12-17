@@ -517,8 +517,18 @@ public actor Engine {
             publish(Self.cachingUnsupportedStatus(destination), for: destination.id)
             return
         } catch {
-            // Gone, or stopped: what was checked keeps its verdict, the rest stays due.
+            // Gone, or stopped: what was checked keeps its verdict, the rest stays due. A bad
+            // copy it found is pending again, so what was published no longer holds.
             log?("Checking copies at \(destination.name) stopped: \(Self.shortReason(error))")
+            var failedBefore = 0
+            if case .copiedAllBut(let failed, _) = caughtUp { failedBefore = failed }
+            if let stats = try? ledger.stats(for: destination.id), stats.pending > failedBefore {
+                if case WriteError.destinationGone = error {
+                    publish(.waiting(lastSeen: lastSeen[destination.id]), for: destination.id)
+                } else {
+                    publish(copyingStatus(for: destination.id), for: destination.id)
+                }
+            }
             return
         }
         if !bad.isEmpty, !halted {

@@ -1225,6 +1225,29 @@ private struct Rig {
         #expect(await rig.engine.reports[rig.destination.id]?.auditDue == 0)
     }
 
+    @Test func auditThatFindsABadCopyThenLosesTheDestinationIsNotCaughtUp() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        for i in threeItems() { try flipFirstByte(rig.root.appendingPathComponent(path(i))) }
+        let later = t0.addingTimeInterval(31 * 86_400)
+        rig.clock.set(later)
+        // The first copy checked is bad; then the NAS goes away.
+        let away = rig.root.deletingLastPathComponent().appendingPathComponent("away-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: away) }
+        let checks = Locked(0)
+        let root = rig.root, resolver = rig.resolver
+        await rig.engine.setBeforeAuditCheck {
+            guard checks.update({ n -> Int in n += 1; return n }) == 2 else { return }
+            try? FileManager.default.moveItem(at: root, to: away)
+            resolver.result.set(.failure(.away))
+        }
+        await rig.engine.runOnce(full: false)
+        #expect(try rig.ledger.stats(for: rig.destination.id).pending == 1)
+        #expect(await rig.status() == .waiting(lastSeen: later))
+    }
+
     @Test func unreadableCopyIsAProblemAfterTheAudit() async throws {
         let rig = try Rig(items: threeItems())
         defer { rig.cleanUp() }

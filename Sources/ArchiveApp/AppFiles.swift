@@ -1,10 +1,12 @@
 import ArchiveCore
 import Foundation
 
-/// Where the app keeps its own files, all inside its sandbox container.
+/// Where the app keeps its own files, all inside its sandbox container. In demo mode they
+/// are all in a temporary folder instead (see `DemoMode`).
 enum AppFiles {
     /// `Library/Application Support/DewPoint` in the container.
     static let support: URL = {
+        if let demo = DemoMode.folder { return demo.appendingPathComponent("DewPoint", isDirectory: true) }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return base.appendingPathComponent("DewPoint", isDirectory: true)
     }()
@@ -16,6 +18,7 @@ enum AppFiles {
 
     /// `Documents/dewpoint.log` in the container.
     static let log: URL = {
+        if let demo = DemoMode.folder { return demo.appendingPathComponent("dewpoint.log") }
         let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         return base.appendingPathComponent("dewpoint.log")
     }()

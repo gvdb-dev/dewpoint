@@ -1,0 +1,49 @@
+# Submitting 1.0 (1)
+
+The App Store build is the open app plus Pro, made from the private repository
+(`internal/Pro/project.yml`). The listing text is in `AppStore/listing.md` and the
+screenshots in `AppStore/Screenshots` (`Scripts/make-screenshots.sh`).
+
+0. **Privacy manifest.** Not in the app yet. It reads free disk space (`SystemDisk`) and file
+   dates (`contentModificationDate`, `stat`), which are "required reason" APIs: without a
+   `PrivacyInfo.xcprivacy` that gives the reasons, App Store Connect refuses the upload. Add one,
+   as Market Bell's, to the app target in both `project.yml` files, before archiving.
+1. **Site pages live.** These must open before App Review looks:
+   https://gvdb.dev/apps/dewpoint/, `/support/` and `/privacy/`.
+2. **In-app purchase.** App Store Connect › DewPoint › Monetization › In-App Purchases:
+   create the non-consumable from `AppStore/listing.md` (product ID `app.gvdb.DewPoint.pro`,
+   US$4.99, Family Sharing off), with the review screenshot `AppStore/Review/pro.png` (how to take
+   it is in the listing). Add it to the version in step 5.
+3. **App information, pricing, privacy.** From `AppStore/listing.md`: subtitle, categories,
+   URLs, age rating, price Free, content rights. App Privacy: "No, we do not collect data from
+   this app", so the store shows **Data Not Collected**.
+4. **Archive and upload,** in `internal/Pro`: `xcodegen`, then archive the scheme "DewPoint"
+   (the App Store app; "Pro Tests" is the tests):
+   `xcodebuild -project DewPointPro.xcodeproj -scheme DewPoint -destination 'generic/platform=macOS' -archivePath build/archive/DewPoint.xcarchive -allowProvisioningUpdates archive`,
+   then `xcodebuild -exportArchive -archivePath build/archive/DewPoint.xcarchive -exportPath build/export -exportOptionsPlist export-appstore.plist -allowProvisioningUpdates`
+   (`method` app-store-connect, `destination` upload). Check the archive's Info.plist says
+   1.0 (1) and its icon is the drop before uploading.
+5. **Version 1.0:** screenshots from `AppStore/Screenshots` in order, promotional text,
+   description, keywords, review notes, build 1, the Pro purchase, manual release, submit.
+6. After approval: release, tag `v1.0` in both repositories, and set the site page to
+   `status: available` with `appStoreUrl`.
+
+## Answers for App Store Connect
+
+- **Export compliance:** no non-exempt encryption. The app only computes SHA-256 checksums
+  (CryptoKit) to check copies; it encrypts nothing and talks to no server.
+  `ITSAppUsesNonExemptEncryption` is already `NO` in the Info.plist, so App Store Connect asks nothing.
+- **Sign-in:** none needed. No account.
+- **Content rights:** no third-party content.
+- **Review notes:** in `AppStore/listing.md`. The key point: no NAS is needed. Any folder works as
+  a destination, on an external disk or on the Mac itself, as long as it isn't inside iCloud
+  Drive or another folder DewPoint copies from (the app refuses that and says why). Checked in the
+  code: a destination is any folder picked in the open panel, kept as a security-scoped bookmark
+  and proven there by writing a small probe file; only a volume missing from `/Volumes` counts
+  as "away".
+
+## On this Mac after archiving
+
+As Market Bell and Off Today found: delete `internal/Pro/build/archive` once uploaded, and if
+macOS registered the archive's copy, unregister it (`lsregister -u` on that path) so it doesn't
+compete with the DewPoint you run.

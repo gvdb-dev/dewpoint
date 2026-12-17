@@ -4,7 +4,7 @@ import SwiftUI
 
 @main
 struct DewPointApp: App {
-    @State private var model = AppModel(entitlements: makeEntitlements())
+    @State private var model = AppModel(entitlements: startingEntitlements())
 
     var body: some Scene {
         MenuBarExtra {
@@ -60,6 +60,14 @@ struct MenuBarLabel: View {
         case .needsAttention: return "DewPoint: needs attention"
         }
     }
+}
+
+/// Pro as the build gives it, or in demo mode always Pro.
+@MainActor func startingEntitlements() -> any Entitlements {
+    #if DEBUG
+    if DemoMode.isOn { return DemoEntitlements() }
+    #endif
+    return makeEntitlements()
 }
 
 /// Debug builds only: `defaults write app.gvdb.DewPoint debugPro -bool YES` unlocks Pro for testing.

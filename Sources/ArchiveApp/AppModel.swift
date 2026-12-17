@@ -72,21 +72,33 @@ final class AppModel {
     @ObservationIgnored private var loginStatusTick = 0
 
     init(entitlements: any Entitlements = FreeEntitlements()) {
+        // Before any of the app's files is touched.
+        DemoMode.checkFilesAreTemporary()
         pro = ProState(entitlements)
         let log = ActivityLog(url: AppFiles.log)
         self.log = log
+        #if DEBUG
+        let demo = DemoMode.isOn ? DemoState(now: Date()) : nil
+        settings = demo?.settings ?? AppFiles.loadSettings(log: log)
+        #else
         settings = AppFiles.loadSettings(log: log)
+        #endif
         awake = AppFiles.loadAwakeClock()
-        photosAccess = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        photosAccess = DemoMode.isOn ? .authorized : PHPhotoLibrary.authorizationStatus(for: .readWrite)
         sourceAccess = SourceAccess(log: log)
-        do {
-            try AppFiles.createSupportDirectory()
-            ledger = try Ledger(url: AppFiles.ledger)
-        } catch {
+        if DemoMode.isOn {
+            // No ledger, so no engine is ever built: nothing is read, copied or checked.
             ledger = nil
-            let message = "DewPoint couldn't open its list of copies, so it won't copy anything: \(error)"
-            startupError = message
-            log.write(message)
+        } else {
+            do {
+                try AppFiles.createSupportDirectory()
+                ledger = try Ledger(url: AppFiles.ledger)
+            } catch {
+                ledger = nil
+                let message = "DewPoint couldn't open its list of copies, so it won't copy anything: \(error)"
+                startupError = message
+                log.write(message)
+            }
         }
         resolver = BookmarkResolver(
             log: { line in log.write(line) },
@@ -101,6 +113,12 @@ final class AppModel {
 
         observeSleepAndQuit()
         pro.onFlip = { [weak self] isPro in self?.proFlipped(isPro) }
+        #if DEBUG
+        if let demo {
+            show(demo)
+            return
+        }
+        #endif
         if settings.setupDone { reconfigure() }
         Task { [weak self] in
             while true {
@@ -155,6 +173,24 @@ final class AppModel {
                                    locked: locked.map(displayStatus(for:)),
                                    lockedHasProblems: locked.contains(where: hasProblems))
     }
+
+    #if DEBUG
+    /// Demo mode: the made-up statuses, as if a run were copying to the first destination.
+    private func show(_ demo: DemoState) {
+        statuses = demo.statuses
+        reports = demo.reports
+        presence = demo.presence
+        activeProblemCounts = demo.reports.mapValues(\.problemCount)
+        phase = .copying
+        log.write("Demo mode: files in \(DemoMode.folder?.path ?? "")")
+        if let folder = DemoShots.folder {
+            Task {
+                await DemoShots.render(self, to: folder)
+                exit(0)
+            }
+        }
+    }
+    #endif
 
     // MARK: Runs
 
@@ -529,6 +565,12 @@ final class AppModel {
     }
 
     func loadProblems() async {
+        #if DEBUG
+        if DemoMode.isOn, let id = problemsDestination {
+            problems = DemoState(now: Date()).problems[id] ?? []
+            return
+        }
+        #endif
         guard let ledger, let id = problemsDestination else { return }
         problems = await Task.detached { (try? ledger.problems(for: id)) ?? [] }.value
     }
@@ -576,6 +618,7 @@ final class AppModel {
     }
 
     func refreshPhotosAccess() {
+        guard !DemoMode.isOn else { return }
         photosAccess = PHPhotoLibrary.authorizationStatus(for: .readWrite)
     }
 
@@ -737,6 +780,7 @@ final class AppModel {
             return SMAppService.mainApp.status == .enabled
         }
         set {
+            guard !DemoMode.isOn else { return }
             do {
                 if newValue { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
                 loginError = nil

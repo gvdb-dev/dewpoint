@@ -40,8 +40,10 @@ struct PopoverView: View {
             Divider()
             HStack {
                 #if DEBUG
-                Button("Run Now") { model.runNowForTesting() }
-                Button("Open Log") { NSWorkspace.shared.open(model.log.url) }
+                if !DemoMode.isOn {
+                    Button("Run Now") { model.runNowForTesting() }
+                    Button("Open Log") { NSWorkspace.shared.open(model.log.url) }
+                }
                 #endif
                 Spacer()
                 Button("Settings…") { open("settings") }

@@ -26,6 +26,8 @@ targets:
     platform: macOS
     sources:
       - path: Sources/ArchiveApp
+      # The app icon, drawn by Scripts/make-icon.swift.
+      - path: Resources/Assets.xcassets
     dependencies:
       - package: DewPoint
         product: ArchiveCore
@@ -54,6 +56,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.gvdb.DewPoint
         PRODUCT_NAME: DewPoint
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
 schemes:
   # The Swift package has schemes of its own, so the app's gets a name apart.
   DewPoint App:

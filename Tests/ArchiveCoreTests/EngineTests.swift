@@ -28,6 +28,23 @@ private func breakCopiesTable(at file: URL) throws {
     guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw POSIXError(.EIO) }
 }
 
+/// A source with albums, copying through a `FakeSource`.
+private final class FakeAlbumSource: Source, AlbumListing, @unchecked Sendable {
+    let inner: FakeSource
+    let lists: Locked<[String: [String]]>
+    init(items: [SourceItem], lists: [String: [String]]) {
+        inner = FakeSource(items: items)
+        self.lists = Locked(lists)
+    }
+    var kinds: Set<ItemKind> { inner.kinds }
+    var folderName: String? { inner.folderName }
+    var scope: String { inner.scope }
+    func scan() async throws -> [SourceItem] { try await inner.scan() }
+    func export(_ item: SourceItem, to url: URL) async throws { try await inner.export(item, to: url) }
+    func release(_ item: SourceItem) async { await inner.release(item) }
+    func albumLists() async -> [String: [String]] { lists.get() }
+}
+
 private struct Rig {
     let root: URL
     let ledger: Ledger
@@ -40,7 +57,7 @@ private struct Rig {
     let destination = Destination(id: "D", name: "Synology", bookmark: Data())
     let engine: Engine
 
-    init(items: [SourceItem], sources extra: [FakeSource] = [], free: Int64 = 100 * gb) throws {
+    init(items: [SourceItem], sources extra: [any Source] = [], free: Int64 = 100 * gb) throws {
         root = FileManager.default.temporaryDirectory
             .appendingPathComponent("engine-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -616,5 +633,42 @@ private struct Rig {
         #expect(await rig.status() == .caughtUp(lastCopy: nil))
         await rig.engine.runOnce(full: false)
         #expect(await rig.status() == .caughtUp(lastCopy: t0))
+    }
+    @Test func albumListsAreWritten() async throws {
+        let photos = FakeAlbumSource(items: threeItems(), lists: [
+            "Trip": ["c", "a", "notCopied"],
+            "trip": ["b"],
+            "Plans: 2027": ["a"],
+            "Nothing yet": ["notCopied"],
+        ])
+        let rig = try Rig(items: [], sources: [photos])
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        func read(_ path: String) throws -> String {
+            try String(contentsOf: rig.root.appendingPathComponent(path), encoding: .utf8)
+        }
+        let a = path(item("a", daysOld: 1)), b = path(item("b", daysOld: 2)), c = path(item("c", daysOld: 3))
+        #expect(try read("Albums/Trip.txt") == [a, c].sorted().map { $0 + "\n" }.joined())
+        #expect(try read("Albums/trip (2).txt") == "\(b)\n")
+        #expect(try read("Albums/Plans_ 2027.txt") == "\(a)\n")
+        #expect(!rig.exists("Albums/Nothing yet.txt"))
+        #expect(!rig.exists(".versions"))
+
+        // A second run with the same lists leaves them alone.
+        await rig.engine.runOnce(full: false)
+        #expect(!rig.exists(".versions"))
+    }
+
+    @Test func albumListsWaitForTheDestination() async throws {
+        let photos = FakeAlbumSource(items: threeItems(), lists: ["Trip": ["a"]])
+        let rig = try Rig(items: [], sources: [photos])
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        try FileManager.default.removeItem(at: rig.root.appendingPathComponent("Albums"))
+        rig.resolver.result.set(.failure(.away))
+        await rig.engine.runOnce(full: false)
+        #expect(!rig.exists("Albums"))
     }
 }

@@ -21,3 +21,10 @@ public enum SourceError: Error, Equatable {
     case accessDenied(String)
     case gone(String)
 }
+
+/// A source that knows albums (Photos). After each run the engine writes one list per
+/// album to `Albums/<album>.txt`: the archive path of each copied item, one per line.
+public protocol AlbumListing: Sendable {
+    /// Album title -> ids of `.photo` items, titles unique.
+    func albumLists() async -> [String: [String]]
+}

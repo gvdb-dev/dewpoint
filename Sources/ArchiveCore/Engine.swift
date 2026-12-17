@@ -137,13 +137,63 @@ public actor Engine {
         var full = full || fullRequested
         fullRequested = false
         while true {
+            var albums: [(file: String, ids: [String])]?
             for destination in destinations {
                 if stopRequested { break }
-                publish(await run(destination, full: full), for: destination.id)
+                let status = await run(destination, full: full)
+                publish(status, for: destination.id)
+                if case .waiting = status { continue }
+                if albums == nil { albums = await albumFiles() }
+                if let albums, !albums.isEmpty { await writeAlbumLists(albums, to: destination) }
             }
             guard fullRequested, !stopRequested else { break }
             fullRequested = false
             full = true
+        }
+    }
+
+    // MARK: Album lists
+
+    /// Every album of every album-listing source, with a file name that is safe and
+    /// unique among them (case-insensitively, as the share may be).
+    private func albumFiles() async -> [(file: String, ids: [String])] {
+        var files: [(file: String, ids: [String])] = []
+        var taken: Set<String> = []
+        for source in sources {
+            guard let listing = source as? any AlbumListing else { continue }
+            let lists = await listing.albumLists()
+            for title in lists.keys.sorted() {
+                let file = Paths.deduplicated(Paths.safeName("\(title).txt"), taken: taken)
+                taken.insert(file)
+                files.append((file: file, ids: lists[title] ?? []))
+            }
+        }
+        return files
+    }
+
+    /// Writes `Albums/<album>.txt` at a destination that is present: the archive paths of
+    /// the album's items that have one, sorted, one per line. An album with none yet is
+    /// left out. Unchanged lists are left as
+    /// they are; changed ones keep their old version, as any file does.
+    private func writeAlbumLists(_ albums: [(file: String, ids: [String])], to destination: Destination) async {
+        guard case .success(let root) = await resolver.resolve(destination) else { return }
+        let writer = SafeWriter(root: root, now: now)
+        for album in albums {
+            if stopRequested { return }
+            let paths = album.ids.compactMap { id -> String? in
+                (try? ledger.assignedPath(for: id, kind: .photo)) ?? nil
+            }
+            if paths.isEmpty { continue }
+            let text = paths.sorted().map { $0 + "\n" }.joined()
+            do {
+                _ = try await writer.write(relativePath: "Albums/\(album.file)", expectedSize: nil) { url in
+                    try Data(text.utf8).write(to: url)
+                }
+            } catch WriteError.destinationGone {
+                return
+            } catch {
+                // A list that could not be written is written again after the next run.
+            }
         }
     }
 

@@ -142,7 +142,7 @@ public final class FolderSource: Source, @unchecked Sendable {
     }
 }
 
-private final class CancelFlag: @unchecked Sendable {
+final class CancelFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var value = false
     var isSet: Bool { lock.withLock { value } }

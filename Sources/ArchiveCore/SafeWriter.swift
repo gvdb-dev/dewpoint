@@ -39,17 +39,23 @@ public struct StallLimits: Sendable {
     public var perMBBeforeFirstByte: Duration
     /// Longest one write to the destination may take.
     public var write: Duration
+    /// Before the first byte of a file whose size isn't known (Shared Album items, and
+    /// library items Photos gave no size for).
+    public var unknownSizeBeforeFirstByte: Duration
 
-    public init(quiet: Duration, perMBBeforeFirstByte: Duration, write: Duration) {
+    public init(quiet: Duration, perMBBeforeFirstByte: Duration, write: Duration,
+                unknownSizeBeforeFirstByte: Duration? = nil) {
         self.quiet = quiet
         self.perMBBeforeFirstByte = perMBBeforeFirstByte
         self.write = write
+        self.unknownSizeBeforeFirstByte = unknownSizeBeforeFirstByte ?? quiet
     }
 
-    /// 30 minutes, plus a second a MB (a download of 8 Mbit/s) before the first byte; 10
-    /// minutes for one write.
-    public static let standard = StallLimits(quiet: .seconds(30 * 60), perMBBeforeFirstByte: .seconds(1),
-                                             write: .seconds(10 * 60))
+    /// 30 minutes, plus 4 s a MB (a download of 2 Mbit/s: 11 hours for a 10 GB video) before
+    /// the first byte, or 4 hours if the size isn't known; 10 minutes for one write.
+    public static let standard = StallLimits(quiet: .seconds(30 * 60), perMBBeforeFirstByte: .seconds(4),
+                                             write: .seconds(10 * 60),
+                                             unknownSizeBeforeFirstByte: .seconds(4 * 3600))
 }
 
 /// The source handed over nothing for longer than its `StallLimits` allow.
@@ -169,6 +175,17 @@ public struct SafeWriter: Sendable {
         let task = Task { try await produce(sink) }
         let outcome = Outcome()
         let check = min(min(limits.quiet, limits.write) / 10, .seconds(30))
+        // Once given up on, the source is told to stop and the file closed when it lets go;
+        // this runs however the wait below ends, since a give-up ends it by throwing.
+        defer {
+            if outcome.gaveUp {
+                task.cancel()
+                Task {
+                    _ = try? await task.value
+                    sink.abandon()
+                }
+            }
+        }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 outcome.attach(continuation)
@@ -193,13 +210,6 @@ public struct SafeWriter: Sendable {
         } onCancel: {
             outcome.end(GivenUp(error: CancellationError()))
         }
-        if outcome.gaveUp {
-            task.cancel()
-            Task {
-                _ = try? await task.value
-                sink.abandon()
-            }
-        }
     }
 
     /// Why a copy with this progress should be given up on now, if it should.
@@ -210,8 +220,12 @@ public struct SafeWriter: Sendable {
             return now - writing > limits.write ? POSIXError(.ETIMEDOUT) : nil
         }
         var allowed = limits.quiet
-        if progress.bytes == 0, let expectedSize, expectedSize > 0 {
-            allowed += limits.perMBBeforeFirstByte * (Double(expectedSize) / 1_000_000)
+        if progress.bytes == 0 {
+            if let expectedSize, expectedSize > 0 {
+                allowed += limits.perMBBeforeFirstByte * (Double(expectedSize) / 1_000_000)
+            } else {
+                allowed = max(allowed, limits.unknownSizeBeforeFirstByte)
+            }
         }
         let quietSince = progress.lastWrite ?? started
         return now - quietSince > allowed ? SourceReadError(SourceStalled(waited: allowed)) : nil

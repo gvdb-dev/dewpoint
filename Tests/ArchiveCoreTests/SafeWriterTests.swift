@@ -501,6 +501,42 @@ private struct Boom: Error {}
         }
     }
 
+    /// Given up on, the source is told to stop, and once it has, the file is closed.
+    @Test func aSourceGivenUpOnIsToldToStop() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var writer = SafeWriter(root: root)
+        writer.stallLimits = Self.quick
+        let stopped = Locked(false)
+        let sinkAfter = Locked<ByteSink?>(nil)
+        await #expect(throws: SourceReadError.self) {
+            _ = try await writer.write(relativePath: "a.jpg", expectedSize: nil) { sink in
+                while !Task.isCancelled { try? await Task.sleep(for: .milliseconds(10)) }
+                sinkAfter.set(sink)
+                stopped.set(true)
+            }
+        }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !stopped.get(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(stopped.get())
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(throws: (any Error).self) { try sinkAfter.get()?.write(Data("late".utf8)) }
+    }
+
+    /// With no size, the wait before the first byte is `unknownSizeBeforeFirstByte`.
+    @Test func anUnknownSizeGetsItsOwnWaitBeforeTheFirstByte() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var writer = SafeWriter(root: root)
+        writer.stallLimits = StallLimits(quiet: .milliseconds(200), perMBBeforeFirstByte: .zero,
+                                         write: .milliseconds(200), unknownSizeBeforeFirstByte: .milliseconds(600))
+        let result = try await writer.write(relativePath: "a.jpg", expectedSize: nil) { sink in
+            try await Task.sleep(for: .milliseconds(400))
+            try sink.write(Data("abc".utf8))
+        }
+        #expect(result.size == 3)
+    }
+
     @Test func cancellingLetsGoOfAStuckSourceAtOnce() async throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }

@@ -694,14 +694,21 @@ public actor Engine {
     /// left out, unless its list was written before: then it is emptied. Unchanged lists
     /// are left as they are; changed ones are replaced (see `writeAppFile`).
     /// Returns false if the destination went away.
-    private func writeAlbumLists(_ albums: [(file: String, ids: [String])], to destination: DestinationID,
+    func writeAlbumLists(_ albums: [(file: String, ids: [String])], to destination: DestinationID,
                                  with writer: SafeWriter) async -> Bool {
+        guard !albums.isEmpty else { return true }
+        let copied: [String: String]
+        do {
+            copied = try ledger.copiedPaths(for: albums.lazy.flatMap(\.ids), kind: .photo, destination: destination)
+        } catch {
+            // Lists made without the ledger would leave out what is copied: written after the next run.
+            log?("Couldn't make the album lists for \(name(of: destination)): \(Self.shortReason(error))")
+            return true
+        }
         for album in albums {
             if stopRequested { return true }
             let relativePath = "Albums/\(album.file)"
-            let paths = album.ids.compactMap { id -> String? in
-                (try? ledger.copiedPath(for: id, kind: .photo, destination: destination)) ?? nil
-            }
+            let paths = album.ids.compactMap { copied[$0] }
             if paths.isEmpty, !writer.exists(relativePath) { continue }
             let text = paths.sorted().map { $0 + "\n" }.joined()
             do {
@@ -719,12 +726,25 @@ public actor Engine {
     /// copied file, its hash, two spaces and its path from the root, sorted by path. A
     /// failure is shown in the destination's report until a later write succeeds.
     /// Returns false if the destination went away.
-    private func writeChecksums(for destination: DestinationID, with writer: SafeWriter) async -> Bool {
+    func writeChecksums(for destination: DestinationID, with writer: SafeWriter) async -> Bool {
         do {
+            // Read before the list, so a copy recorded meanwhile counts as a change next time.
+            let inputs = try ledger.checksumInputs(for: destination)
+            // Nothing it is made from has changed since it was written, and the file there is
+            // still the size written: what building it again (some 30 MB for a big library)
+            // and comparing would find. A file changed at the same size is not read either way.
+            if try ledger.checksumsWritten(for: destination) == inputs,
+               let previous = try ledger.appFile(for: destination, path: Self.checksumsFile),
+               writer.regularFileSize(Self.checksumsFile) == previous.size {
+                checksumsErrors[destination] = nil
+                return true
+            }
             let sums = try ledger.checksums(for: destination)
             if sums.isEmpty, !writer.exists(Self.checksumsFile) { return true }
             let text = sums.map { "\($0.sha256)  \($0.relativePath)\n" }.joined()
             try await writeAppFile(Self.checksumsFile, Data(text.utf8), to: destination, with: writer)
+            // If this isn't kept, the file is only built again next time.
+            try? ledger.recordChecksumsWritten(for: destination, inputs: inputs)
             checksumsErrors[destination] = nil
         } catch WriteError.destinationGone {
             return false

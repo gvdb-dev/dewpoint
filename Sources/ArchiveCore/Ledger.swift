@@ -110,6 +110,20 @@ public final class Ledger: @unchecked Sendable {
             try migrate()
             // Only an index, so no new schema version: a ledger with it still opens in 1.0.
             try exec("CREATE INDEX IF NOT EXISTS copies_problems ON copies(destination) WHERE last_error IS NOT NULL")
+            // Counts, per destination, each change to what SHA256SUMS is made from (a copy's
+            // hash or path), so an unchanged file is not built again (see `checksumInputs`).
+            // Triggers, so a change made through any code is counted, an older DewPoint's
+            // too. Only triggers writing to the state table: a ledger with them opens in 1.0.
+            try exec("""
+                CREATE TRIGGER IF NOT EXISTS copies_sums_insert AFTER INSERT ON copies
+                WHEN NEW.sha256 != '' AND NEW.path != ''
+                BEGIN \(Self.countChecksumChange("NEW")) END;
+                CREATE TRIGGER IF NOT EXISTS copies_sums_update AFTER UPDATE OF destination, path, sha256 ON copies
+                WHEN OLD.destination IS NOT NEW.destination OR OLD.path IS NOT NEW.path OR OLD.sha256 IS NOT NEW.sha256
+                BEGIN \(Self.countChecksumChange("OLD")) \(Self.countChecksumChange("NEW")) END;
+                CREATE TRIGGER IF NOT EXISTS copies_sums_delete AFTER DELETE ON copies
+                BEGIN \(Self.countChecksumChange("OLD")) END;
+                """)
         } catch {
             sqlite3_close(handle)
             db = nil
@@ -118,6 +132,15 @@ public final class Ledger: @unchecked Sendable {
     }
 
     deinit { sqlite3_close(db) }
+
+    /// The statement, in a trigger on copies, that counts a change at the destination of
+    /// the `row` (NEW or OLD).
+    private static func countChecksumChange(_ row: String) -> String {
+        """
+        INSERT INTO state(key, value) VALUES('checksumInputs:' || \(row).destination, 1)
+            ON CONFLICT(key) DO UPDATE SET value = value + 1;
+        """
+    }
 
     /// Brings a ledger made by older code up to `schemaVersion`, one step at a time, each
     /// step with its new version number in one transaction.
@@ -170,7 +193,7 @@ public final class Ledger: @unchecked Sendable {
         try queue.sync {
             try exec("BEGIN IMMEDIATE")
             do {
-                try upsert(items, scope: scope, at: date)
+                try upsert(items, scope: scope, at: date, onlyChanged: true)
                 try exec("COMMIT")
             } catch {
                 try? exec("ROLLBACK")
@@ -234,13 +257,25 @@ public final class Ledger: @unchecked Sendable {
         }
     }
 
-    private func upsert(_ items: [SourceItem], scope: String, at date: Date) throws {
+    /// With `onlyChanged`, an item already stored exactly as given (and not marked removed)
+    /// is left as it is, `last_seen` included. iCloud Drive and chosen folders have no change
+    /// feed, so each run hands over every file, and rewriting every row each hour wrote the
+    /// whole scope to disk for nothing. Nothing reads `last_seen` but `recordScan`, which
+    /// writes every row; what a chunked scan saw is kept by `ScanRecorder` for `finishScan`.
+    private func upsert(_ items: [SourceItem], scope: String, at date: Date, onlyChanged: Bool = false) throws {
+        let changed = onlyChanged ? """
+            WHERE items.scope IS NOT excluded.scope OR items.name IS NOT excluded.name
+                OR items.grp IS NOT excluded.grp OR items.date IS NOT excluded.date
+                OR items.size IS NOT excluded.size OR items.fingerprint IS NOT excluded.fingerprint
+                OR items.removed_at IS NOT NULL
+            """ : ""
         let upsert = try prepare("""
             INSERT INTO items(id, kind, scope, name, grp, date, size, fingerprint, last_seen, removed_at)
             VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
             ON CONFLICT(id, kind) DO UPDATE SET scope = excluded.scope, name = excluded.name, grp = excluded.grp,
                 date = excluded.date, size = excluded.size, fingerprint = excluded.fingerprint,
                 last_seen = excluded.last_seen, removed_at = NULL
+            \(changed)
             """, [])
         defer { sqlite3_finalize(upsert) }
         for item in items {
@@ -475,6 +510,24 @@ public final class Ledger: @unchecked Sendable {
         }
     }
 
+    /// `copiedPath` for many items at once, by item id: those with no copy here are left
+    /// out. One query for all of them (an album list of a big library asked one per photo).
+    public func copiedPaths(for itemIDs: some Sequence<String>, kind: ItemKind,
+                            destination: DestinationID) throws -> [String: String] {
+        // The ids go in as one JSON array, which SQLite reads as rows: much faster than a
+        // statement per id. CROSS JOIN keeps the ids the outer loop, so each is looked up in
+        // the primary key; the other way round reads every copy once per id.
+        let ids = String(decoding: try JSONEncoder().encode(Array(itemIDs)), as: UTF8.self)
+        return try queue.sync {
+            let rows = try query("""
+                SELECT c.item_id, c.path FROM json_each(?) w CROSS JOIN copies c
+                  ON c.item_id = w.value AND c.kind = ? AND c.destination = ?
+                WHERE c.sha256 != '' AND c.path != ''
+                """, [.text(ids), .text(kind.rawValue), .text(destination)]) { (id: $0.text(0), path: $0.text(1)) }
+            return Dictionary(rows, uniquingKeysWith: { first, _ in first })
+        }
+    }
+
     /// Assigned paths whose parent directory is exactly `directory`.
     public func takenPaths(inDirectory directory: String) throws -> Set<String> {
         try queue.sync { try takenPathsOnQueue(inDirectory: directory) }
@@ -670,6 +723,34 @@ public final class Ledger: @unchecked Sendable {
                 WHERE destination = ? AND sha256 != '' AND path != ''
                 ORDER BY path
                 """, [.text(destination)]) { (relativePath: $0.text(0), sha256: $0.text(1)) }
+        }
+    }
+
+    /// Goes up with every change to what `checksums(for:)` returns for this destination (a
+    /// copy's hash or path added, changed or removed), counted by triggers on copies. Equal
+    /// values mean the same list.
+    public func checksumInputs(for destination: DestinationID) throws -> Int64 {
+        try queue.sync {
+            try query("SELECT value FROM state WHERE key = ?", [.text("checksumInputs:" + destination)]) {
+                $0.int(0)
+            }.first ?? 0
+        }
+    }
+
+    /// The `checksumInputs` that the SHA256SUMS last written at this destination was made
+    /// at, or nil if none is on record.
+    public func checksumsWritten(for destination: DestinationID) throws -> Int64? {
+        try queue.sync {
+            try query("SELECT value FROM state WHERE key = ?", [.text("checksumsWritten:" + destination)]) {
+                $0.int(0)
+            }.first
+        }
+    }
+
+    public func recordChecksumsWritten(for destination: DestinationID, inputs: Int64) throws {
+        try queue.sync {
+            try run("INSERT INTO state(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [.text("checksumsWritten:" + destination), .int(inputs)])
         }
     }
 

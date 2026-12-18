@@ -52,6 +52,100 @@ import Testing
         #expect(try ledger.freePath("Photos/2023/11/IMG_999999.HEIC") == "Photos/2023/11/IMG_999999.HEIC")
     }
 
+    /// The hourly rescan of an iCloud Drive of 100,000 files that has not changed, in the
+    /// scan's chunks, then its end. Nothing is written for files that did not change (every
+    /// row and its items_scope entry was rewritten before), and what is gone is still marked
+    /// removed.
+    @Test(.timeLimit(.minutes(5))) func unchangedDriveRescan() throws {
+        let scale = try ScaleLedger(photos: 0, drive: 100_000)
+        let ledger = scale.ledger
+        let watcher = try LedgerWatcher(scale.url)
+        let files = (0..<100_000).map(ScaleLedger.driveFile)
+        let before = try watcher.version()
+        let later = t0.addingTimeInterval(3600)
+        let time = try seconds {
+            for start in stride(from: 0, to: files.count, by: 1_000) {
+                try ledger.recordChunk(Array(files[start..<start + 1_000]), scope: ScaleLedger.driveScope, at: later)
+            }
+        }
+        #expect(try watcher.version() == before, "an unchanged rescan wrote to the ledger")
+        #expect(time < 3, "took \(time) s")
+        // Ten were not found this time.
+        let seen = Set(files.dropFirst(10).map(\.id))
+        let finish = try seconds {
+            try ledger.finishScan(scope: ScaleLedger.driveScope, seen: seen, kinds: nil, at: later)
+        }
+        #expect(finish < 3, "took \(finish) s")
+        #expect(try ledger.liveItemCount(scope: ScaleLedger.driveScope) == 100_000 - 10)
+        print("unchangedDriveRescan: record \(time) s, finish \(finish) s")
+    }
+
+    /// A caught-up run at a destination with 300,000 copies: SHA256SUMS (about 30 MB) is
+    /// built and hashed once, then not again while nothing it is made from has changed
+    /// (0.27 s here on a local disk before, each caught-up run). A change makes it again,
+    /// exactly as before.
+    @Test(.timeLimit(.minutes(5))) func checksumsOfALibraryAreBuiltOnlyWhenChanged() async throws {
+        let scale = try ScaleLedger(photos: 200_000, drive: 100_000, copiedTo: ["A"])
+        let ledger = scale.ledger
+        let root = scale.folder.appendingPathComponent("NAS", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let engine = Engine(ledger: ledger, sources: [], destinations: [], resolver: FakeResolver(.success(root)),
+                            disk: FakeDisk(1_000_000_000_000), now: { [t0] in t0 })
+        let writer = SafeWriter(root: root)
+        let file = root.appendingPathComponent("SHA256SUMS")
+        func expected() throws -> Data {
+            Data(try ledger.checksums(for: "A").map { "\($0.sha256)  \($0.relativePath)\n" }.joined().utf8)
+        }
+        var ok = false
+        let first = try await seconds { ok = await engine.writeChecksums(for: "A", with: writer) }
+        #expect(ok)
+        #expect(try Data(contentsOf: file) == (try expected()))
+        let again = try await seconds { ok = await engine.writeChecksums(for: "A", with: writer) }
+        #expect(ok)
+        #expect(again < 0.1, "took \(again) s")
+        #expect(try Data(contentsOf: file) == (try expected()))
+
+        try ledger.markCopied(ScaleLedger.photo(5), to: "A",
+                              result: WriteResult(relativePath: "Photos/new.heic", size: 1, sha256: String(repeating: "a", count: 64),
+                                                  versionedPrevious: nil), at: t0)
+        let changed = try await seconds { ok = await engine.writeChecksums(for: "A", with: writer) }
+        #expect(ok)
+        #expect(try Data(contentsOf: file) == (try expected()))
+        print("checksums: first \(first) s, unchanged \(again) s, changed \(changed) s")
+    }
+
+    /// Album lists for 100 albums of 1,000 photos each, of a library of 200,000: their
+    /// photos' paths are looked up together, not one query per photo (1.6 s here before,
+    /// 0.55 s after, most of it writing the lists).
+    @Test(.timeLimit(.minutes(5))) func albumListsOfALibrary() async throws {
+        let scale = try ScaleLedger(photos: 200_000, copiedTo: ["A"], pending: 5_000)
+        let ledger = scale.ledger
+        let root = scale.folder.appendingPathComponent("NAS", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let engine = Engine(ledger: ledger, sources: [], destinations: [], resolver: FakeResolver(.success(root)),
+                            disk: FakeDisk(1_000_000_000_000), now: { [t0] in t0 })
+        let albums = (0..<100).map { album in
+            (file: "Album \(album).txt", ids: (0..<1_000).map { ScaleLedger.photoID(album * 1_000 + $0) } + ["not-a-photo"])
+        }
+        var ok = false
+        let time = try await seconds { ok = await engine.writeAlbumLists(albums, to: "A", with: SafeWriter(root: root)) }
+        #expect(ok)
+        #expect(time < 1.2, "took \(time) s")
+        // The first 5,000 photos aren't copied yet, so the first five albums are left out.
+        for album in [0, 4, 5, 99] {
+            let url = root.appendingPathComponent("Albums/Album \(album).txt")
+            guard album >= 5 else {
+                #expect(!FileManager.default.fileExists(atPath: url.path))
+                continue
+            }
+            let expected = try albums[album].ids.compactMap {
+                try ledger.copiedPath(for: $0, kind: .photo, destination: "A")
+            }.sorted().map { $0 + "\n" }.joined()
+            #expect(try String(contentsOf: url, encoding: .utf8) == expected)
+        }
+        print("album lists: \(time) s")
+    }
+
     /// Ten items left to copy of 300,000. Each call still reads every item (about 0.4 s
     /// here), as finding the few without a copy needs; the limit catches anything worse.
     @Test(.timeLimit(.minutes(5))) func pendingWhenFewAreLeft() throws {

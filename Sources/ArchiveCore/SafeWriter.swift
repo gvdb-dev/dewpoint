@@ -310,6 +310,15 @@ public struct SafeWriter: Sendable {
         throw POSIXError.current()
     }
 
+    /// The size of the regular file at `relativePath`, or nil if there is none there (no
+    /// file, something else, or it can't be looked at).
+    func regularFileSize(_ relativePath: String) -> Int64? {
+        var info = stat()
+        guard lstat(root.appendingPathComponent(relativePath).path, &info) == 0,
+              info.st_mode & S_IFMT == S_IFREG else { return nil }
+        return Int64(info.st_size)
+    }
+
     /// Whether something is at `relativePath` now.
     func exists(_ relativePath: String) -> Bool {
         FileManager.default.fileExists(atPath: root.appendingPathComponent(relativePath).path)

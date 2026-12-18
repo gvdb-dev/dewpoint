@@ -442,6 +442,77 @@ import Testing
         #expect(sums.map(\.sha256) == ["sha-a", "sha-b", "sha-c"])
     }
 
+    /// What `SHA256SUMS` is made from (each copy's hash and path at a destination) is
+    /// counted on every change, so the file is only built again when it could differ. Also
+    /// a change made by other code, such as an older DewPoint, through its own connection.
+    @Test func checksumInputsCountEveryChangeOfAHashOrPath() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("ledger.sqlite")
+        let ledger = try Ledger(url: url)
+        let a = item("a"), b = item("b")
+        try ledger.recordScan([a, b], scope: "photos", at: t0)
+        var last = try ledger.checksumInputs(for: "A")
+        func changed() throws -> Bool {
+            let now = try ledger.checksumInputs(for: "A")
+            defer { last = now }
+            return now != last
+        }
+        // A failure with no copy, and what only concerns the check of a copy: no change.
+        try ledger.recordProblem(a, for: "A", reason: "x", at: t0)
+        #expect(try !changed())
+        try ledger.markCopied(a, to: "A", result: result("Photos/a.jpg", sha: "s1"), at: t0)
+        #expect(try changed())
+        try ledger.recordProblem(a, for: "A", reason: "y", at: t0)
+        try ledger.markAudited(relativePath: "Photos/a.jpg", for: "A", ok: false, at: t0)
+        try ledger.markUnreadable(relativePath: "Photos/a.jpg", for: "A", reason: "z", at: t0)
+        try ledger.markAudited(relativePath: "Photos/a.jpg", for: "A", ok: true, at: t0)
+        #expect(try !changed())
+        // Copied again at the same moment: a new hash, or a new path, is a change.
+        try ledger.markCopied(a, to: "A", result: result("Photos/a.jpg", sha: "s2"), at: t0)
+        #expect(try changed())
+        try ledger.markCopied(a, to: "A", result: result("Photos/a (2).jpg", sha: "s2"), at: t0)
+        #expect(try changed())
+        // Another destination's copies are not this one's.
+        try ledger.markCopied(b, to: "B", result: result("Photos/b.jpg", sha: "s3"), at: t0)
+        #expect(try !changed())
+        // Written through another connection.
+        var db: OpaquePointer?
+        guard sqlite3_open(url.path, &db) == SQLITE_OK else { throw POSIXError(.EIO) }
+        defer { sqlite3_close(db) }
+        #expect(sqlite3_exec(db, "UPDATE copies SET sha256 = 's4' WHERE destination = 'A'", nil, nil, nil) == SQLITE_OK)
+        #expect(try changed())
+        #expect(sqlite3_exec(db, "DELETE FROM copies WHERE destination = 'A'", nil, nil, nil) == SQLITE_OK)
+        #expect(try changed())
+        // Remembered with the file, and across a reopen.
+        #expect(try ledger.checksumsWritten(for: "A") == nil)
+        try ledger.recordChecksumsWritten(for: "A", inputs: last)
+        let reopened = try Ledger(url: url)
+        #expect(try reopened.checksumsWritten(for: "A") == last)
+        #expect(try reopened.checksumInputs(for: "A") == last)
+        #expect(try reopened.checksumsWritten(for: "B") == nil)
+    }
+
+    @Test func copiedPathsOfManyItemsAtOnce() throws {
+        let ledger = try memory()
+        let items = ["a", "b", "c", "d"].map { item($0) } + [item("a", kind: .sharedPhoto)]
+        try ledger.recordScan(items, scope: "photos", at: t0)
+        try ledger.markCopied(items[0], to: "A", result: result("Photos/a.jpg"), at: t0)
+        try ledger.markCopied(items[1], to: "A", result: result("Photos/b.jpg"), at: t0)
+        try ledger.markCopied(items[2], to: "B", result: result("Photos/c.jpg"), at: t0)
+        try ledger.markCopied(items[4], to: "A", result: result("Shared Albums/a.jpg"), at: t0)
+        try ledger.recordProblem(items[3], for: "A", reason: "x", at: t0)
+        let ids = ["a", "b", "c", "d", "missing", "a"]
+        let paths = try ledger.copiedPaths(for: ids, kind: .photo, destination: "A")
+        #expect(paths == ["a": "Photos/a.jpg", "b": "Photos/b.jpg"])
+        // The same answer as asking one at a time.
+        for id in ids {
+            #expect(paths[id] == (try ledger.copiedPath(for: id, kind: .photo, destination: "A")))
+        }
+        #expect(try ledger.copiedPaths(for: [], kind: .photo, destination: "A").isEmpty)
+    }
+
     @Test func upgradesAVersionZeroLedger() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -608,6 +679,48 @@ import Testing
         #expect(try ledger.stats(for: "A").removedAtSource == 2)
     }
 
+    /// A rescan of a source with no change feed (iCloud Drive, a chosen folder) hands over
+    /// every item each time. Only what is new or changed is written: an hourly run must not
+    /// rewrite the whole scope. What is written is what a full upsert would have stored.
+    @Test func rescanWritesOnlyWhatChanged() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("ledger.sqlite")
+        let ledger = try Ledger(url: url)
+        let watcher = try LedgerWatcher(url)
+        func drive(_ id: String, name: String? = nil, group: String? = "Docs", daysOld: Int = 0,
+                   size: Int64 = 100, fingerprint: String = "f1", scope: String = "drive") -> SourceItem {
+            item(id, kind: .driveFile, name: name, group: group, daysOld: daysOld, size: size,
+                 fingerprint: fingerprint, scope: scope)
+        }
+        let all = ["a", "b", "c", "d", "e", "g"].map { drive($0) }
+        try ledger.recordChunk(all, scope: "drive", at: t0)
+        // "f" was recorded by another source first.
+        try ledger.recordChunk([drive("f", scope: "folder:F")], scope: "folder:F", at: t0)
+        // "g" went away, then came back as it was.
+        try ledger.finishScan(scope: "drive", seen: Set(all.dropLast().map(\.id)), kinds: nil, at: t0)
+        #expect(try ledger.stats(for: "A").removedAtSource == 1)
+
+        let before = try watcher.version()
+        try ledger.recordChunk(Array(all.dropLast()), scope: "drive", at: t0.addingTimeInterval(3600))
+        #expect(try watcher.version() == before, "an unchanged rescan wrote to the ledger")
+
+        let changed = [drive("a", name: "A.jpg"), drive("b", group: nil), drive("c", daysOld: 1),
+                       drive("d", size: 101), drive("e", fingerprint: "f2"), drive("f"), drive("g")]
+        try ledger.recordChunk(changed, scope: "drive", at: t0.addingTimeInterval(7200))
+        #expect(try watcher.version() != before)
+        #expect(try ledger.stats(for: "A").removedAtSource == 0)
+        // Every field as given, the scope as recorded, and seen at the time of the change.
+        let rows = try watcher.items()
+        for item in changed {
+            #expect(rows[item.id] == ItemRow(scope: "drive", name: item.name, group: item.group,
+                                             date: item.date.timeIntervalSince1970, size: item.size,
+                                             fingerprint: item.fingerprint, lastSeen: t0.timeIntervalSince1970 + 7200,
+                                             removed: false))
+        }
+    }
+
     @Test func pendingCanLeaveOutScopes() throws {
         let ledger = try memory()
         try ledger.recordScan([item("p")], scope: "photos", at: t0)
@@ -626,5 +739,46 @@ import Testing
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_step(stmt) == SQLITE_ROW else { throw POSIXError(.EIO) }
         return Int(sqlite3_column_int(stmt, 0))
+    }
+}
+
+struct ItemRow: Equatable {
+    var scope: String, name: String, group: String?, date: Double, size: Int64, fingerprint: String
+    var lastSeen: Double, removed: Bool
+}
+
+/// A second connection to a ledger file, to see from outside what the ledger wrote.
+final class LedgerWatcher {
+    private var db: OpaquePointer?
+
+    init(_ url: URL) throws {
+        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { throw POSIXError(.EIO) }
+    }
+
+    deinit { sqlite3_close(db) }
+
+    /// Changes whenever another connection commits a change to the file, and only then.
+    func version() throws -> Int64 {
+        try rows("PRAGMA data_version") { sqlite3_column_int64($0, 0) }.first ?? -1
+    }
+
+    func items() throws -> [String: ItemRow] {
+        let all = try rows("SELECT id, scope, name, grp, date, size, fingerprint, last_seen, removed_at FROM items") { stmt in
+            (String(cString: sqlite3_column_text(stmt, 0)),
+             ItemRow(scope: String(cString: sqlite3_column_text(stmt, 1)), name: String(cString: sqlite3_column_text(stmt, 2)),
+                     group: sqlite3_column_text(stmt, 3).map { String(cString: $0) }, date: sqlite3_column_double(stmt, 4),
+                     size: sqlite3_column_int64(stmt, 5), fingerprint: String(cString: sqlite3_column_text(stmt, 6)),
+                     lastSeen: sqlite3_column_double(stmt, 7), removed: sqlite3_column_type(stmt, 8) != SQLITE_NULL))
+        }
+        return Dictionary(uniqueKeysWithValues: all)
+    }
+
+    func rows<T>(_ sql: String, _ map: (OpaquePointer) -> T) throws -> [T] {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { throw POSIXError(.EIO) }
+        defer { sqlite3_finalize(stmt) }
+        var out: [T] = []
+        while sqlite3_step(stmt) == SQLITE_ROW { out.append(map(stmt)) }
+        return out
     }
 }

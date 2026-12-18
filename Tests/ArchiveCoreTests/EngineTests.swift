@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import SQLite3
 import Testing
@@ -1422,6 +1423,87 @@ private struct Rig {
         let updated = try String(contentsOf: rig.root.appendingPathComponent("SHA256SUMS"), encoding: .utf8)
         #expect(updated.split(separator: "\n").count == 6)
         #expect(!rig.exists(".versions"))
+    }
+
+    /// SHA256SUMS is not built again while nothing it is made from has changed, but every
+    /// change shows, even a copy made again at the same moment, and the file is always
+    /// byte for byte what the ledger's copies make.
+    @Test func checksumsFollowEveryChange() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        let file = rig.root.appendingPathComponent("SHA256SUMS")
+        func expected() throws -> Data {
+            Data(try rig.ledger.checksums(for: rig.destination.id).map { "\($0.sha256)  \($0.relativePath)\n" }.joined().utf8)
+        }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(try Data(contentsOf: file) == (try expected()))
+        let written = try FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date
+
+        // Nothing changed: left as it is.
+        await rig.engine.runOnce(full: false)
+        #expect(try FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date == written)
+
+        // "a" changed and is copied again, the clock not having moved.
+        var changed = item("a", daysOld: 1, size: 20)
+        changed.fingerprint = "f-a2"
+        rig.source.items.update { items in items = items.map { $0.id == "a" ? changed : $0 } }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
+        #expect(try Data(contentsOf: file) == (try expected()))
+        #expect(try String(contentsOf: file, encoding: .utf8).contains(SafeWriter.hex(SHA256.hash(data: Data(repeating: 7, count: 20)))))
+
+        // Replaced at the destination by something else: written again, theirs kept.
+        try Data("someone else's\n".utf8).write(to: file)
+        await rig.engine.runOnce(full: false)
+        #expect(try Data(contentsOf: file) == (try expected()))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: rig.root.appendingPathComponent(".versions/SHA256SUMS").path).count == 1)
+
+        // Deleted at the destination: written again.
+        try FileManager.default.removeItem(at: file)
+        await rig.engine.runOnce(full: false)
+        #expect(try Data(contentsOf: file) == (try expected()))
+    }
+
+    /// An iCloud Drive scan that finds nothing (on a new Mac, still syncing) marks its files
+    /// removed but touches nothing at the destination; found again as they were, they are
+    /// live again, and nothing is copied again.
+    @Test func emptyDriveScanLeavesTheDestinationAlone() async throws {
+        let files = [item("d1", daysOld: 4, kind: .driveFile, scope: "drive"),
+                     item("d2", daysOld: 5, kind: .driveFile, scope: "drive")]
+        let drive = FakeSource(kinds: [.driveFile], scope: "drive", items: files)
+        let rig = try Rig(items: threeItems(), sources: [drive])
+        defer { rig.cleanUp() }
+        func snapshot() throws -> [String: Date] {
+            var found: [String: Date] = [:]
+            let walker = FileManager.default.enumerator(at: rig.root, includingPropertiesForKeys: [.contentModificationDateKey])
+            while let url = walker?.nextObject() as? URL {
+                found[url.path] = try url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            }
+            return found
+        }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
+        let before = try snapshot()
+
+        drive.items.set([])
+        rig.clock.set(t0.addingTimeInterval(3600))
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(try rig.ledger.stats(for: rig.destination.id).removedAtSource == 2)
+        #expect(try snapshot() == before)
+
+        drive.items.set(files)
+        rig.clock.set(t0.addingTimeInterval(7200))
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(try rig.ledger.stats(for: rig.destination.id).removedAtSource == 0)
+        #expect(try rig.ledger.liveItemCount(scope: "drive") == 2)
+        #expect(drive.exported.get().sorted() == ["d1", "d2"])
+        #expect(try snapshot() == before)
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
     }
 
     @Test func sumsWaitUntilCaughtUp() async throws {

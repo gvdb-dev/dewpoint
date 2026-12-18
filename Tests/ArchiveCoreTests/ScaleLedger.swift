@@ -43,6 +43,13 @@ final class ScaleLedger {
                    group: nil, date: t0.addingTimeInterval(Double(-index) * 60), size: 2_000_000, fingerprint: "f1")
     }
 
+    /// Drive file `index`, as the ledger holds it.
+    static func driveFile(_ index: Int) -> SourceItem {
+        SourceItem(id: String(format: "drive-%07d", index), kind: .driveFile, scope: driveScope,
+                   name: String(format: "Document %07d.pdf", index), group: String(format: "Folder %03d", index % 100),
+                   date: t0.addingTimeInterval(-86400 * 365 - Double(index) * 60), size: 500_000, fingerprint: "f1")
+    }
+
     private static func fill(_ url: URL, photos: Int, drive: Int, destinations: [DestinationID], pending: Int) throws {
         var db: OpaquePointer?
         guard sqlite3_open(url.path, &db) == SQLITE_OK, let db else { throw ScaleError.sql("open") }
@@ -77,7 +84,7 @@ final class ScaleLedger {
         for destination in destinations {
             try exec("""
                 INSERT INTO copies(item_id, kind, destination, fingerprint, path, sha256, copied_at)
-                SELECT i.id, i.kind, '\(destination)', i.fingerprint, p.path, 'sha', \(t0)
+                SELECT i.id, i.kind, '\(destination)', i.fingerprint, p.path, lower(hex(randomblob(32))), \(t0)
                 FROM items i JOIN paths p ON p.item_id = i.id AND p.kind = i.kind
                 WHERE NOT (i.kind = 'photo' AND i.date > \(t0) - \(pending) * 60)
                 """)
@@ -92,6 +99,13 @@ final class ScaleLedger {
 func seconds(_ body: () throws -> Void) rethrows -> Double {
     let started = ContinuousClock.now
     try body()
+    let elapsed = ContinuousClock.now - started
+    return Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+}
+
+func seconds(_ body: () async throws -> Void) async rethrows -> Double {
+    let started = ContinuousClock.now
+    try await body()
     let elapsed = ContinuousClock.now - started
     return Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
 }

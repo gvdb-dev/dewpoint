@@ -538,6 +538,68 @@ private struct Boom: Error {}
         #expect(result.size == 3)
     }
 
+    /// The flush after the last write never returns: a timeout, and the file never gets its
+    /// name, also once the flush does end.
+    @Test func aFlushThatHangsIsATimeout() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let release = Locked(false)
+        defer { release.set(true) }
+        var writer = SafeWriter(root: root)
+        writer.stallLimits = Self.quick
+        writer.duringFinish = { while !release.get() { usleep(10_000) } }
+        let started = ContinuousClock.now
+        await #expect(throws: WriteError.destinationGone) {
+            _ = try await writer.write(relativePath: "a.jpg", expectedSize: nil, produce: write("abc"))
+        }
+        #expect(ContinuousClock.now - started < .seconds(2))
+        release.set(true)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("a.jpg").path))
+        #expect(partials(in: root).isEmpty)
+    }
+
+    /// The read-back never returns: a timeout, and the file never gets its name.
+    @Test func aReadBackThatHangsIsATimeout() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let release = Locked(false)
+        defer { release.set(true) }
+        var writer = SafeWriter(root: root)
+        writer.stallLimits = Self.quick
+        writer.duringEachRead = { while !release.get() { usleep(10_000) } }
+        let started = ContinuousClock.now
+        await #expect(throws: WriteError.destinationGone) {
+            _ = try await writer.write(relativePath: "a.jpg", expectedSize: nil, produce: write("abc"))
+        }
+        #expect(ContinuousClock.now - started < .seconds(2))
+        release.set(true)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("a.jpg").path))
+        #expect(partials(in: root).isEmpty)
+    }
+
+    /// A read-back that is slow but keeps reading is not given up on, however long it takes
+    /// in all: the limit is for each read.
+    @Test func aSlowButSteadyReadBackIsNotGivenUpOn() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var writer = SafeWriter(root: root)
+        writer.stallLimits = Self.quick
+        // Four reads of 1 MB (and the last, empty), 80 ms each against a 200 ms limit. Timed
+        // by the clock, not a sleep: a sleep on a utility thread can be stretched.
+        writer.duringEachRead = {
+            let until = ContinuousClock.now + .milliseconds(80)
+            while ContinuousClock.now < until {}
+        }
+        let data = Data(repeating: 7, count: 4 * SafeWriter.chunkSize)
+        let result = try await writer.write(relativePath: "a.jpg", expectedSize: Int64(data.count)) { sink in
+            try sink.write(data)
+        }
+        #expect(result.size == Int64(data.count))
+        #expect(try Data(contentsOf: root.appendingPathComponent("a.jpg")) == data)
+    }
+
     @Test func cancellingLetsGoOfAStuckSourceAtOnce() async throws {
         let root = try makeRoot()
         defer { try? FileManager.default.removeItem(at: root) }

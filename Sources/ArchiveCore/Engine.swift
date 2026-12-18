@@ -48,7 +48,8 @@ public actor Engine {
     private let destinations: [Destination]
     private let resolver: any DestinationResolver
     private let disk: any DiskSpace
-    private let floor: Int64
+    /// Copying pauses below this much free space on the Mac (see `setFloor`).
+    private var floor: Int64
     private let now: @Sendable () -> Date
     private let fileExists: @Sendable (URL) throws -> Bool
     /// One line per status change, copy, failed check and audit, for the app's log.
@@ -81,6 +82,8 @@ public actor Engine {
     private var scanTask: Task<Void, Never>?
     /// The sweep for old temp files going on, off this actor; cancelled by `stop`.
     private var sweepTask: Task<PartialFiles.Sweep, Error>?
+    /// The full check's looking for one chunk of copies, off this actor; cancelled by `stop`.
+    private var checkTask: Task<MissingLook, Never>?
     /// Counts `scanAndRun` calls, so a cancellation that arrives late stops only its own run.
     private var runNumber = 0
     /// A full run asked for while another run was going; done when that one finishes.
@@ -159,6 +162,12 @@ public actor Engine {
         self.fullChecksDue = fullCheck
         self.fileExists = fileExists
         self.log = log
+    }
+
+    /// A new disk floor, from Settings: the next file is checked against it. Changing it
+    /// needs no new engine, so a run going on carries on.
+    public func setFloor(_ bytes: Int64) {
+        floor = bytes
     }
 
     /// For tests: runs on each temp file just before it is read back.
@@ -776,6 +785,7 @@ public actor Engine {
         stopRequested = true
         scanTask?.cancel()
         sweepTask?.cancel()
+        checkTask?.cancel()
         wakeCopying()
     }
 
@@ -1160,33 +1170,42 @@ public actor Engine {
     /// and the check stops. A missing top folder (such as `Photos`) with the root there
     /// means its files are missing: once the resolver has found the destination there and
     /// writable again, they are queued and the check goes on.
+    ///
+    /// The looking (an lstat per copy, hundreds of thousands on a NAS) is done off this
+    /// actor a chunk at a time, so the statuses and `stop` don't wait behind it. A stop
+    /// ends the chunk being looked at; what it had found is not queued (the check is cut
+    /// short either way, and the next one looks again).
     private func requeueMissing(for destination: Destination, root: URL) async -> CheckEnd {
-        guard let copies = try? ledger.auditCandidates(for: destination.id, limit: Int.max) else { return .cutShort }
+        let ledger = ledger
+        let id = destination.id
+        let read = Task.detached(priority: .utility) { try? ledger.auditCandidates(for: id, limit: Int.max) }
+        guard let copies = await read.value else { return .cutShort }
+        let exists = fileExists
         var topsLookedAt: Set<String> = []
         var start = 0
         while start < copies.count {
             if stopRequested { return .cutShort }
-            var missing: [String] = []
-            for copy in copies[start..<min(start + Self.checkChunk, copies.count)] {
-                do {
-                    if try !fileExists(root.appendingPathComponent(copy.relativePath)) {
-                        missing.append(copy.relativePath)
-                    }
-                } catch {
-                    return await destinationStillThere(destination) ? .cutShort : .gone
-                }
+            let paths = copies[start..<min(start + Self.checkChunk, copies.count)].map(\.relativePath)
+            let looked = topsLookedAt
+            let look = Task.detached(priority: .utility) {
+                Self.lookForMissing(paths, under: root, topsLookedAt: looked, exists: exists)
             }
+            checkTask = look
+            let found = await look.value
+            checkTask = nil
+            if found.stopped || stopRequested { return .cutShort }
+            if found.failed {
+                return await destinationStillThere(destination) ? .cutShort : .gone
+            }
+            let missing = found.missing
             if !missing.isEmpty {
-                guard (try? fileExists(root)) == true else {
+                guard found.rootThere else {
                     return await destinationStillThere(destination) ? .cutShort : .gone
                 }
-                let tops = Set(missing.compactMap { $0.split(separator: "/").first.map(String.init) })
-                for top in tops.sorted() where topsLookedAt.insert(top).inserted {
+                for (top, there) in found.tops {
+                    topsLookedAt.insert(top)
                     // Only a plain "not there" is missing; anything else cuts the check short.
-                    let there: Bool
-                    do {
-                        there = try fileExists(root.appendingPathComponent(top))
-                    } catch {
+                    guard let there else {
                         return await destinationStillThere(destination) ? .cutShort : .gone
                     }
                     if there { continue }
@@ -1209,9 +1228,53 @@ public actor Engine {
                 }
             }
             start += Self.checkChunk
-            await Task.yield()
         }
         return .done
+    }
+
+    /// What one chunk of the full check found (see `lookForMissing`).
+    struct MissingLook: Sendable {
+        /// Copies plainly missing (ENOENT), in order.
+        var missing: [String] = []
+        /// A copy could be looked at only with an error other than ENOENT: the chunk stopped there.
+        var failed = false
+        /// Its task was cancelled (a stop) before the end of the chunk.
+        var stopped = false
+        /// With copies missing: whether the root is there (false also if looking failed).
+        var rootThere = false
+        /// With copies missing and the root there: each of their top folders not looked at
+        /// before, sorted, with whether it is there (nil: looking failed, and the list ends there).
+        var tops: [(name: String, there: Bool?)] = []
+    }
+
+    /// Looks for each of `paths` under `root`, off the engine. Stops at the first error
+    /// other than ENOENT, or when its task is cancelled. Missing copies are only half the
+    /// answer: the root, and the top folders they are in, are looked at too.
+    static func lookForMissing(_ paths: [String], under root: URL, topsLookedAt: Set<String>,
+                               exists: (URL) throws -> Bool) -> MissingLook {
+        var look = MissingLook()
+        for path in paths {
+            if Task.isCancelled {
+                look.stopped = true
+                return look
+            }
+            do {
+                if try !exists(root.appendingPathComponent(path)) { look.missing.append(path) }
+            } catch {
+                look.failed = true
+                return look
+            }
+        }
+        guard !look.missing.isEmpty else { return look }
+        look.rootThere = (try? exists(root)) == true
+        guard look.rootThere else { return look }
+        let tops = Set(look.missing.compactMap { $0.split(separator: "/").first.map(String.init) })
+        for top in tops.sorted() where !topsLookedAt.contains(top) {
+            let there = try? exists(root.appendingPathComponent(top))
+            look.tops.append((top, there))
+            if there == nil { break }
+        }
+        return look
     }
 
     /// Which of a few copies are plainly missing (ENOENT) while the root is there. Any other

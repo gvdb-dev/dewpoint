@@ -114,6 +114,37 @@ import Testing
         print("checksums: first \(first) s, unchanged \(again) s, changed \(changed) s")
     }
 
+    /// Check Everything on a slow NAS (2 ms a file looked at): the engine still answers at
+    /// once, and a stop ends the check at once. Each chunk of 500 lstats ran on the engine
+    /// before, so both waited up to a second here (minutes on a NAS that hangs).
+    @Test(.timeLimit(.minutes(5))) func aFullCheckOnASlowNASLeavesTheEngineFree() async throws {
+        let scale = try ScaleLedger(photos: 5_000, copiedTo: ["A"])
+        let root = scale.folder.appendingPathComponent("NAS", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let looked = Locked(0)
+        let engine = Engine(ledger: scale.ledger, sources: [],
+                            destinations: [Destination(id: "A", name: "NAS", bookmark: Data())],
+                            resolver: FakeResolver(.success(root)), disk: FakeDisk(1_000_000_000_000),
+                            now: { [t0] in t0 },
+                            fileExists: { [looked] _ in
+                                looked.update { $0 += 1 }
+                                usleep(2_000)
+                                return true
+                            })
+        let run = Task { await engine.runOnce(full: true) }
+        while looked.get() < 50 { try await Task.sleep(for: .milliseconds(5)) }
+        let status = try await seconds { _ = await engine.statuses }
+        #expect(status < 0.25, "took \(status) s")
+        let stop = try await seconds {
+            await engine.stop()
+            await run.value
+        }
+        #expect(stop < 0.5, "took \(stop) s")
+        // Cut short: far from every copy was looked at.
+        #expect(looked.get() < 5_000)
+        print("full check on a slow NAS: status \(status) s, stop \(stop) s")
+    }
+
     /// Album lists for 100 albums of 1,000 photos each, of a library of 200,000: their
     /// photos' paths are looked up together, not one query per photo (1.6 s here before,
     /// 0.55 s after, most of it writing the lists).

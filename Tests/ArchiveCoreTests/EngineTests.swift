@@ -271,6 +271,28 @@ private struct Rig {
         #expect(rig.exists("Shared Albums/Trip/s.jpg"))
     }
 
+    /// A new disk floor from Settings reaches the engine as it is, with no new engine.
+    @Test func aNewFloorAppliesToTheSameEngine() async throws {
+        let rig = try Rig(items: threeItems(), free: 19 * gb)
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .pausedLowDisk(free: 19 * gb))
+        // Paused, so resuming still needs the margin above the new floor: 15 GB.
+        await rig.engine.setFloor(10 * gb)
+        await rig.engine.runOnce(full: false)
+        #expect(rig.source.exported.get() == ["a", "b", "c"])
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
+
+        let raised = try Rig(items: threeItems(), free: 25 * gb)
+        defer { raised.cleanUp() }
+        await raised.engine.setFloor(30 * gb)
+        await raised.engine.scanAll()
+        await raised.engine.runOnce(full: false)
+        #expect(await raised.status() == .pausedLowDisk(free: 25 * gb))
+        #expect(raised.source.exported.get().isEmpty)
+    }
+
     @Test func lowDiskPausesAndResumes() async throws {
         let rig = try Rig(items: threeItems(), free: 19 * gb)
         defer { rig.cleanUp() }

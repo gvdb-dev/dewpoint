@@ -437,7 +437,8 @@ struct ScheduleSection: View {
                     subtitle: "Files are fetched to the Mac before they are copied.",
                     tile: IconTile("internaldrive.fill", color: Palette.lowDisk)) {
                 Stepper("Pause when the Mac has less than \(model.settings.diskFloorGB) GB free",
-                        value: model.setting(\.diskFloorGB, rebuild: true), in: 5...500, step: 5)
+                        value: Binding(get: { model.settings.diskFloorGB }, set: { model.setDiskFloor($0) }),
+                        in: 5...500, step: 5)
                     .labelsHidden()
             }
         }

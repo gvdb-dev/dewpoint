@@ -304,3 +304,40 @@ import Testing
         #expect(settings.inactiveScopes(isPro: false) == ["drive"])
     }
 }
+
+@Suite struct CoalescerTests {
+    /// A burst of calls (a few switches flipped in a row) runs only the last, once, after it.
+    @MainActor @Test func aBurstRunsOnceAfterTheLast() async throws {
+        let coalescer = Coalescer(delay: .milliseconds(500))
+        var runs: [Int] = []
+        for index in 0..<5 {
+            coalescer.schedule { runs.append(index) }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(runs.isEmpty)
+        #expect(coalescer.isWaiting)
+        try await Task.sleep(for: .milliseconds(1_000))
+        #expect(runs == [4])
+        #expect(!coalescer.isWaiting)
+    }
+
+    @MainActor @Test func callsFarApartEachRun() async throws {
+        let coalescer = Coalescer(delay: .milliseconds(50))
+        var runs = 0
+        coalescer.schedule { runs += 1 }
+        try await Task.sleep(for: .milliseconds(400))
+        coalescer.schedule { runs += 1 }
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(runs == 2)
+    }
+
+    @MainActor @Test func cancelledRunsNothing() async throws {
+        let coalescer = Coalescer(delay: .milliseconds(50))
+        var runs = 0
+        coalescer.schedule { runs += 1 }
+        coalescer.cancel()
+        #expect(!coalescer.isWaiting)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(runs == 0)
+    }
+}

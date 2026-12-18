@@ -37,7 +37,8 @@ public struct StallLimits: Sendable {
     /// Added to `quiet` before the first byte, per MB the file is expected to be: Photos and
     /// iCloud Drive download a file in full before handing any of it over.
     public var perMBBeforeFirstByte: Duration
-    /// Longest one write to the destination may take.
+    /// Longest one write to the destination may take; also the flush and close after the
+    /// last write, and each read of the read-back.
     public var write: Duration
     /// Before the first byte of a file whose size isn't known (Shared Album items, and
     /// library items Photos gave no size for).
@@ -89,6 +90,10 @@ public struct SafeWriter: Sendable {
     public var stallLimits = StallLimits.standard
     /// For tests: runs inside each write to the destination, as a write that hangs would.
     var duringEachWrite: (@Sendable () -> Void)?
+    /// For tests: runs inside the flush after the last write, as an fsync that hangs would.
+    var duringFinish: (@Sendable () -> Void)?
+    /// For tests: runs before each read of a read-back, as a slow or stuck read would.
+    var duringEachRead: (@Sendable () -> Void)?
 
     public init(root: URL, now: @escaping @Sendable () -> Date = Date.init) {
         self.root = root
@@ -120,8 +125,11 @@ public struct SafeWriter: Sendable {
 
         let temp = directory.appendingPathComponent(Self.tempName(for: target.lastPathComponent))
         var sink: HashingFileSink?
+        // Given up on while the flush or the read-back was stuck: that thread still has the file.
+        var leftBehind = false
         do {
-            let opened = try HashingFileSink(creating: temp, duringEachWrite: duringEachWrite)
+            let opened = try HashingFileSink(creating: temp, duringEachWrite: duringEachWrite,
+                                             duringFinish: duringFinish)
             sink = opened
             do {
                 try await watched(produce, into: opened, expectedSize: expectedSize)
@@ -137,12 +145,30 @@ public struct SafeWriter: Sendable {
                 if error is SourceError || error is CancellationError { throw error }
                 throw SourceReadError(error)
             }
-            let written = try opened.finish()
-            if let expectedSize, expectedSize != written.size {
-                throw WriteError.sizeMismatch(expected: expectedSize, got: written.size)
+            // The flush and the read-back each run on a thread of their own, given up on like
+            // a write once the destination stops answering (see `offThread`).
+            let written: FileHash
+            let readBack: FileHash
+            do {
+                let limit = stallLimits.write
+                written = try await Self.offThread(limit: limit) { _ in
+                    let (hash, size) = try opened.finish()
+                    return FileHash(hash: hash, size: size)
+                }
+                if let expectedSize, expectedSize != written.size {
+                    throw WriteError.sizeMismatch(expected: expectedSize, got: written.size)
+                }
+                let hook = beforeReadBack
+                readBack = try await Self.offThread(limit: limit) { progressed in
+                    try hook?(temp)
+                    let (hash, size) = try self.uncachedSHA256(of: temp, progressed: progressed)
+                    return FileHash(hash: hash, size: size)
+                }
+            } catch let given as GivenUp {
+                sink = nil
+                leftBehind = true
+                throw given.error
             }
-            try beforeReadBack?(temp)
-            let readBack = try uncachedSHA256(of: temp)
             guard readBack.size == written.size, readBack.hash == written.hash else {
                 throw WriteError.verifyFailed
             }
@@ -155,9 +181,86 @@ public struct SafeWriter: Sendable {
             return try place(temp: temp, at: target, relativePath: relativePath,
                              size: written.size, hash: written.hash)
         } catch {
+            if leftBehind {
+                // The destination isn't answering, so nothing more is asked of it on this
+                // thread: the temp file is removed from another (or by a later sweep).
+                DispatchQueue.global(qos: .utility).async { try? FileManager.default.removeItem(at: temp) }
+                throw Self.isNetworkLoss(error) ? WriteError.destinationGone : error
+            }
             sink?.abandon()
             try? fm.removeItem(at: temp)
             throw failure(error)
+        }
+    }
+
+    /// A hash and the size of what it was made from.
+    private struct FileHash: Sendable {
+        let hash: String
+        let size: Int64
+    }
+
+    /// Runs `body` on a thread of its own, so a call that hangs on a destination that stopped
+    /// answering (an fsync, a read) holds that thread, never the caller's. Gives up once
+    /// `body` has gone `limit` without progress (it calls the closure it is handed after
+    /// each step), throwing `GivenUp` with a timeout, or at once when this task is
+    /// cancelled. `body` is left to end when it can, and what it returns then is dropped.
+    private static func offThread<T: Sendable>(
+        limit: Duration, _ body: @escaping @Sendable (_ progressed: @escaping @Sendable () -> Void) throws -> T
+    ) async throws -> T {
+        let pending = Pending<T>()
+        let check = min(limit / 10, .seconds(30))
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<T, Error>) in
+                pending.attach(continuation)
+                DispatchQueue.global(qos: .utility).async {
+                    pending.end(Result { try body { pending.progressed() } })
+                }
+                Task {
+                    while !pending.isEnded {
+                        try? await Task.sleep(for: check)
+                        if pending.quietFor > limit { pending.end(.failure(GivenUp(error: POSIXError(.ETIMEDOUT)))) }
+                    }
+                }
+            }
+        } onCancel: {
+            pending.end(.failure(GivenUp(error: CancellationError())))
+        }
+    }
+
+    /// The end of an `offThread` call: the first of `body` ending, a stall and a cancellation.
+    private final class Pending<T: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<T, Error>?
+        private var result: Result<T, Error>?
+        private var resumed = false
+        private var lastProgress = ContinuousClock.now
+
+        var isEnded: Bool { lock.withLock { result != nil } }
+        var quietFor: Duration { lock.withLock { ContinuousClock.now - lastProgress } }
+
+        func progressed() {
+            lock.withLock { lastProgress = .now }
+        }
+
+        func attach(_ continuation: CheckedContinuation<T, Error>) {
+            lock.withLock { self.continuation = continuation }
+            resumeIfReady()
+        }
+
+        func end(_ outcome: Result<T, Error>) {
+            lock.withLock {
+                if result == nil { result = outcome }
+            }
+            resumeIfReady()
+        }
+
+        private func resumeIfReady() {
+            let ready: (CheckedContinuation<T, Error>, Result<T, Error>)? = lock.withLock {
+                guard !resumed, let continuation, let result else { return nil }
+                resumed = true
+                return (continuation, result)
+            }
+            if let (continuation, result) = ready { continuation.resume(with: result) }
         }
     }
 
@@ -456,7 +559,8 @@ public struct SafeWriter: Sendable {
 
     /// Hashes the file through a fresh descriptor with caching off, so the bytes come from
     /// the destination rather than from what this Mac still remembers writing.
-    func uncachedSHA256(of url: URL) throws -> (hash: String, size: Int64) {
+    /// `progressed` is called after each read.
+    func uncachedSHA256(of url: URL, progressed: (() -> Void)? = nil) throws -> (hash: String, size: Int64) {
         let chunkSize = Self.chunkSize
         let fd = open(url.path, O_RDONLY | O_CLOEXEC)
         guard fd >= 0 else { throw POSIXError.current() }
@@ -467,6 +571,7 @@ public struct SafeWriter: Sendable {
         var size: Int64 = 0
         var buffer = [UInt8](repeating: 0, count: chunkSize)
         while true {
+            duringEachRead?()
             let count = buffer.withUnsafeMutableBytes { read(fd, $0.baseAddress, chunkSize) }
             if count < 0 {
                 if errno == EINTR { continue }
@@ -475,6 +580,7 @@ public struct SafeWriter: Sendable {
             if count == 0 { break }
             buffer.withUnsafeBytes { hasher.update(bufferPointer: UnsafeRawBufferPointer(rebasing: $0[..<count])) }
             size += Int64(count)
+            progressed?()
         }
         return (Self.hex(hasher.finalize()), size)
     }
@@ -519,9 +625,12 @@ final class HashingFileSink: ByteSink, @unchecked Sendable {
     private var current = Progress()
     var progress: Progress { progressLock.withLock { current } }
     private let duringEachWrite: (@Sendable () -> Void)?
+    private let duringFinish: (@Sendable () -> Void)?
 
-    init(creating url: URL, duringEachWrite: (@Sendable () -> Void)? = nil) throws {
+    init(creating url: URL, duringEachWrite: (@Sendable () -> Void)? = nil,
+         duringFinish: (@Sendable () -> Void)? = nil) throws {
         self.duringEachWrite = duringEachWrite
+        self.duringFinish = duringFinish
         fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o644)
         guard fd >= 0 else { throw POSIXError.current() }
         // Keep written pages out of the cache, so the read-back has less to find there.
@@ -575,6 +684,7 @@ final class HashingFileSink: ByteSink, @unchecked Sendable {
                 close(descriptor)
                 throw failed
             }
+            duringFinish?()
             guard fsync(descriptor) == 0 else {
                 let error = POSIXError.current()
                 close(descriptor)

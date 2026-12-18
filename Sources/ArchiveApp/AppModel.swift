@@ -24,6 +24,9 @@ final class AppModel {
     /// How often the app looks at whether a check is due (see `DisplayRules.checkDue`).
     static let presenceInterval: Duration = .seconds(60)
     static let reminderCheckInterval: TimeInterval = 15 * 60
+    /// How long the settings must stay unchanged before the engine is rebuilt for them, so
+    /// a few switches flipped in a row rebuild it once.
+    static let settleTime: Duration = .milliseconds(800)
 
     /// Whether Pro is unlocked, its price, and buying it. A purchase or a refund
     /// mid-session changes it, and the engine is rebuilt (see `proFlipped`).
@@ -63,7 +66,14 @@ final class AppModel {
     @ObservationIgnored private var chain: Task<Void, Never>?
     @ObservationIgnored private var jobs = 0
     @ObservationIgnored private var runPending = false
+    /// New settings wait for a rebuild (settling, or queued).
     @ObservationIgnored private var rebuildPending = false
+    /// The rebuild is in the queue of jobs and hasn't started.
+    @ObservationIgnored private var rebuildQueued = false
+    @ObservationIgnored private let rebuildSettle = Coalescer(delay: AppModel.settleTime)
+    /// The latest disk floor handed to the engine, in order.
+    @ObservationIgnored private var floorUpdate: Task<Void, Never>?
+    @ObservationIgnored private let floorSettle = Coalescer(delay: AppModel.settleTime)
     /// A run that is going should stop after its current file (new settings are waiting).
     @ObservationIgnored private var stopWanted = false
     /// When each destination was last looked for.
@@ -128,7 +138,7 @@ final class AppModel {
             return
         }
         #endif
-        if settings.setupDone { reconfigure() }
+        if settings.setupDone { reconfigure(settle: false) }
         Task { [weak self] in
             while true {
                 try? await Task.sleep(for: Self.presenceInterval)
@@ -504,17 +514,31 @@ final class AppModel {
         return task
     }
 
-    /// Stops any run after its current file and builds a new engine from the settings.
-    /// Calls made while one is waiting are folded into it.
-    func reconfigure() {
-        stopWanted = runPending
-        guard !rebuildPending else { return }
+    /// Stops any run after its current file and builds a new engine from the settings, once
+    /// they have been still for `settleTime` (with `settle`). Until the rebuild, a run asked
+    /// for is held back and started after it, as if the rebuild were already queued. Calls
+    /// made while one is waiting are folded into it.
+    func reconfigure(settle: Bool = true) {
+        stopWanted = true
         rebuildPending = true
+        guard !rebuildQueued else { return }
+        if settle {
+            rebuildSettle.schedule { [weak self] in self?.queueRebuild() }
+        } else {
+            queueRebuild()
+        }
+    }
+
+    private func queueRebuild() {
+        rebuildSettle.cancel()
+        guard !rebuildQueued else { return }
+        rebuildQueued = true
         enqueue { [weak self] in await self?.rebuild() }
     }
 
     private func rebuild() async {
         rebuildPending = false
+        rebuildQueued = false
         stopWanted = false
         guard settings.setupDone, let ledger else { return }
         let inactive = settings.inactiveScopes(isPro: isPro)
@@ -653,6 +677,30 @@ final class AppModel {
         change(&settings)
         save()
         if rebuild, settings.setupDone { reconfigure() }
+    }
+
+    /// The disk floor needs no new engine: the engine has it at once, and a run going on
+    /// carries on (its next file is checked against it). Once the clicks settle, a
+    /// destination paused for low disk is tried again.
+    func setDiskFloor(_ gb: Int) {
+        update(rebuild: false) { $0.diskFloorGB = gb }
+        guard settings.setupDone, let engine else { return }
+        let bytes = settings.diskFloorBytes
+        let previous = floorUpdate
+        floorUpdate = Task {
+            await previous?.value
+            await engine.setFloor(bytes)
+        }
+        floorSettle.schedule { [weak self] in self?.diskFloorSettled() }
+    }
+
+    private func diskFloorSettled() {
+        log.write("Pause below \(settings.diskFloorGB) GB free")
+        let paused = activeDestinations.contains {
+            if case .pausedLowDisk = statuses[$0.id] { return true }
+            return false
+        }
+        if paused { startRun(full: false, reason: "new disk floor") }
     }
 
     func finishSetup() {

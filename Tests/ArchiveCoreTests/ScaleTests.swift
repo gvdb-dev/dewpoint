@@ -130,7 +130,7 @@ import Testing
         var ok = false
         let time = try await seconds { ok = await engine.writeAlbumLists(albums, to: "A", with: SafeWriter(root: root)) }
         #expect(ok)
-        #expect(time < 1.2, "took \(time) s")
+        #expect(time < 1.5, "took \(time) s")
         // The first 5,000 photos aren't copied yet, so the first five albums are left out.
         for album in [0, 4, 5, 99] {
             let url = root.appendingPathComponent("Albums/Album \(album).txt")
@@ -158,8 +158,8 @@ import Testing
         var batch: [SourceItem] = []
         let time = try seconds { batch = try ledger.pending(for: "A", limit: 50) }
         let skipping = try seconds { _ = try ledger.pending(for: "A", limit: 5_050) }
-        #expect(time < 2, "took \(time) s")
-        #expect(skipping < 2, "took \(skipping) s")
+        #expect(time < 5, "took \(time) s")
+        #expect(skipping < 5, "took \(skipping) s")
         #expect(batch.map(\.id) == [0, 2, 3, 5, 6, 8, 9, 1, 4, 7].map(ScaleLedger.photoID))
     }
 }

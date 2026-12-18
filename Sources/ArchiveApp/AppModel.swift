@@ -596,6 +596,7 @@ final class AppModel {
         #if DEBUG
         if DemoMode.isOn, let id = problemsDestination {
             problems = DemoState(now: DemoMode.now ?? Date()).problems[id] ?? []
+            problemsLoading = false
             return
         }
         #endif

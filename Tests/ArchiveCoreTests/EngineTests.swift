@@ -2318,6 +2318,11 @@ extension ScanningTests {
         // Not walking on to i26...i50: the same newest ones again.
         #expect(rig.source.exported.get().first == "i1")
         #expect(!rig.source.exported.get().contains("i26"))
+        // And the run after that goes on past them, in case they are what fails.
+        rig.source.exported.set([])
+        rig.clock.set(t0.addingTimeInterval(7200))
+        await rig.engine.runOnce(full: false)
+        #expect(rig.source.exported.get().first == "i26")
     }
 
     @Test func fullAmongOtherErrorsStillSaysFull() async throws {

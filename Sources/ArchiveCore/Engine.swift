@@ -92,7 +92,8 @@ public actor Engine {
     /// Why `SHA256SUMS` could not be written at a destination's last try.
     private var checksumsErrors: [DestinationID: String] = [:]
     /// Destinations whose last run stopped at `itemFailureLimit`: their next run tries the
-    /// newest items first again, failed or not, rather than walking on through the library.
+    /// newest items first again, failed or not, rather than walking on through the library
+    /// (a NAS that takes the probe but no real file). The run after that walks on again.
     private var hitItemFailureLimit: Set<DestinationID> = []
     /// When a spot check last started a check of every copy, per destination.
     private var lastSpotFullCheck: [DestinationID: Date] = [:]
@@ -561,7 +562,8 @@ public actor Engine {
             if case .copiedAllBut(let failed, _) = caughtUp { failedBefore = failed }
             let unreadable = (try? ledger.unreadableCount(for: destination.id)) ?? 0
             // A copy it couldn't read isn't caught up either.
-            if let stats = try? ledger.stats(for: destination.id), stats.pending + unreadable > failedBefore {
+            if checksumsErrors[destination.id] == nil, let stats = try? ledger.stats(for: destination.id),
+               stats.pending + unreadable > failedBefore {
                 if case WriteError.destinationGone = error {
                     publish(.waiting(lastSeen: lastSeen[destination.id]), for: destination.id)
                 } else if stats.pending > failedBefore {
@@ -885,7 +887,9 @@ public actor Engine {
                         return .needsAttention("Copying to \(destination.name) keeps failing: \(Self.shortReason(error)). Is it full?")
                     }
                     if failuresInARow >= Self.itemFailureLimit {
-                        hitItemFailureLimit.insert(destination.id)
+                        // Alternate: if the newest items are themselves what fails, the run
+                        // after next goes on past them.
+                        if problemsLast { hitItemFailureLimit.insert(destination.id) }
                         return .needsAttention("Copying to \(destination.name) keeps failing: \(Self.shortReason(error)).")
                     }
                     if failuresInARow % Self.failureLimit == 0 {

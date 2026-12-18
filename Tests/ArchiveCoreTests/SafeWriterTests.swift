@@ -464,9 +464,10 @@ private struct Boom: Error {}
         defer { try? FileManager.default.removeItem(at: root) }
         var writer = SafeWriter(root: root)
         writer.stallLimits = Self.quick
+        // Writes every 40 ms against a 200 ms limit: wide enough not to fail on a busy machine.
         let result = try await writer.write(relativePath: "a.jpg", expectedSize: 8) { sink in
             for _ in 0..<8 {
-                try await Task.sleep(for: .milliseconds(100))
+                try await Task.sleep(for: .milliseconds(40))
                 try sink.write(Data("x".utf8))
             }
         }

@@ -11,7 +11,7 @@ struct ProblemsView: View {
         VStack(alignment: .leading, spacing: 16) {
             if let name = destinationName {
                 HStack(alignment: .top, spacing: 12) {
-                    if model.problems.isEmpty {
+                    if model.problems.isEmpty, !model.problemsLoading {
                         IconTile.destination(size: 38)
                     } else {
                         IconTile("exclamationmark.triangle.fill", color: Palette.warning, size: 38)
@@ -23,7 +23,17 @@ struct ProblemsView: View {
                     }
                 }
             }
-            if model.problems.isEmpty {
+            if model.problems.isEmpty, model.problemsLoading {
+                VStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text("Loading problems\u{2026}").font(.system(size: 13.5, weight: .semibold))
+                    Text("This can take a while when DewPoint is busy checking for new files.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 26)
+                .card(padding: nil)
+            } else if model.problems.isEmpty {
                 VStack(spacing: 10) {
                     IconTile("checkmark", color: Palette.done, size: 44)
                     Text("No problems").font(.system(size: 13.5, weight: .semibold))

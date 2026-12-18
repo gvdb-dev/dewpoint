@@ -48,6 +48,8 @@ final class AppModel {
     /// The destination whose problems the Problems window shows, and the list.
     private(set) var problemsDestination: DestinationID?
     private(set) var problems: [ItemProblem] = []
+    /// While the list is read from the ledger (which can wait behind a long scan).
+    private(set) var problemsLoading = false
 
     let log: ActivityLog
     private let notifier = Notifier()
@@ -586,6 +588,7 @@ final class AppModel {
     func showProblems(for destination: DestinationID) {
         problemsDestination = destination
         problems = []
+        problemsLoading = true
         Task { await loadProblems() }
     }
 
@@ -596,8 +599,13 @@ final class AppModel {
             return
         }
         #endif
-        guard let ledger, let id = problemsDestination else { return }
-        problems = await Task.detached { (try? ledger.problems(for: id)) ?? [] }.value
+        guard let ledger, let id = problemsDestination else { problemsLoading = false; return }
+        problemsLoading = true
+        let loaded = await Task.detached { try? ledger.problems(for: id) }.value
+        // Another destination's list may have been asked for meanwhile.
+        guard problemsDestination == id else { return }
+        if let loaded { problems = loaded }
+        problemsLoading = false
     }
 
     func dismiss(_ problem: ItemProblem) {

@@ -1107,9 +1107,8 @@ public actor Engine {
     private func path(for item: SourceItem, folderName: String?) throws -> String {
         if let assigned = try ledger.assignedPath(for: item.id, kind: item.kind) { return assigned }
         let wanted = Paths.relativePath(for: item, folderName: folderName)
-        let directory = wanted.lastIndex(of: "/").map { String(wanted[..<$0]) } ?? ""
         func claim() throws -> String {
-            let candidate = Paths.deduplicated(wanted, taken: try ledger.takenPaths(inDirectory: directory))
+            let candidate = try ledger.freePath(wanted)
             try ledger.assignPath(candidate, to: item.id, kind: item.kind)
             return candidate
         }

@@ -86,7 +86,12 @@ public enum Paths {
     /// Case-insensitive, because the NAS share may be. The numbered name stays within 255 bytes.
     public static func deduplicated(_ path: String, taken: Set<String>) -> String {
         let takenFolded = Set(taken.map { $0.lowercased() })
-        guard takenFolded.contains(path.lowercased()) else { return path }
+        return deduplicated(path) { takenFolded.contains($0.lowercased()) }
+    }
+
+    /// The first of `path`, "name (2).ext", "name (3).ext" and so on that `isTaken` says is free.
+    public static func deduplicated(_ path: String, isTaken: (String) throws -> Bool) rethrows -> String {
+        guard try isTaken(path) else { return path }
         let slash = path.lastIndex(of: "/")
         let dir = slash.map { String(path[...$0]) } ?? ""
         let leaf = slash.map { String(path[path.index(after: $0)...]) } ?? path
@@ -96,7 +101,7 @@ public enum Paths {
             let suffix = " (\(n))"
             let shortStem = fit(stem, reserving: suffix.utf8.count + ext.utf8.count)
             let candidate = "\(dir)\(shortStem)\(suffix)\(ext)"
-            if !takenFolded.contains(candidate.lowercased()) { return candidate }
+            if try !isTaken(candidate) { return candidate }
             n += 1
         }
     }

@@ -106,6 +106,33 @@ import Testing
         #expect(try ledger.takenPaths(inDirectory: nfd) == ["\(nfd)/a.jpg"])
     }
 
+    /// `freePath` looks up one name instead of reading the folder: it must give the same
+    /// path the folder check gave, for every kind of name.
+    @Test func freePathMatchesTheFolderCheck() throws {
+        let ledger = try memory()
+        let taken = ["Photos/2023/11/IMG_0001.HEIC", "Photos/2023/11/img_0002.heic", "Photos/2023/11/IMG_0002 (2).HEIC",
+                     "Photos/2023/11/sub/IMG_0003.HEIC", "Photos/2023/10/IMG_0004.HEIC",
+                     "Drive/Caf\u{E9}/r\u{E9}sum\u{E9}.pdf", "Drive/Caf\u{E9}/\u{C9}T\u{C9}.txt",
+                     "Drive/Cafe\u{301}/notes.txt", "Drive/\u{1F600}/a.txt", "top.txt"]
+        for (index, path) in taken.enumerated() {
+            try ledger.assignPath(path, to: "t\(index)", kind: .driveFile)
+        }
+        let wanted = ["Photos/2023/11/IMG_0001.HEIC", "Photos/2023/11/img_0001.heic", "Photos/2023/11/IMG_0002.HEIC",
+                      "Photos/2023/11/IMG_0003.HEIC", "Photos/2023/11/IMG_0004.HEIC", "Photos/2023/11/new.jpg",
+                      "Photos/2023/11/sub/img_0003.HEIC", "Photos/2023/10/IMG_0004.heic",
+                      "Drive/Caf\u{E9}/r\u{E9}sum\u{E9}.pdf", "Drive/Caf\u{E9}/RE\u{301}SUME\u{301}.PDF",
+                      "Drive/Caf\u{E9}/\u{E9}t\u{E9}.txt", "Drive/Caf\u{E9}/notes.txt", "Drive/Cafe\u{301}/NOTES.txt",
+                      "Drive/Cafe\u{301}/notes.txt", "Drive/\u{1F600}/A.TXT", "Drive/\u{1F600}/b.txt",
+                      "TOP.txt", "other.txt", String(repeating: "x", count: 252) + ".txt"]
+        for path in wanted {
+            let directory = path.lastIndex(of: "/").map { String(path[..<$0]) } ?? ""
+            let before = Paths.deduplicated(path, taken: try ledger.takenPaths(inDirectory: directory))
+            #expect(try ledger.freePath(path) == before, "\(path)")
+        }
+        #expect(try ledger.freePath("Photos/2023/11/IMG_0002.HEIC") == "Photos/2023/11/IMG_0002 (3).HEIC")
+        #expect(try ledger.freePath("Drive/Caf\u{E9}/\u{E9}t\u{E9}.txt") == "Drive/Caf\u{E9}/\u{E9}t\u{E9} (2).txt")
+    }
+
     @Test func assignedPathNeverChanges() throws {
         let ledger = try memory()
         try ledger.assignPath("Photos/a.jpg", to: "a", kind: .photo)

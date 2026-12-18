@@ -199,8 +199,13 @@ public final class Ledger: @unchecked Sendable {
                     guard sqlite3_step(insert) == SQLITE_DONE else { throw failure() }
                     sqlite3_reset(insert)
                 }
+                // The id range statements below run once per changed asset, so each must look
+                // up its range in the primary key, not walk the whole scope. Without the unary
+                // `+` (which keeps a term from choosing an index, and changes nothing else)
+                // SQLite picks items_scope or items_pending and reads every item of the scope
+                // each time: minutes after a big Photos import, with the ledger locked.
                 for prefix in seenIDPrefixes where !prefix.isEmpty {
-                    try run("INSERT OR IGNORE INTO temp.scan_seen(id) SELECT id FROM items WHERE scope = ? AND id >= ? AND id < ?",
+                    try run("INSERT OR IGNORE INTO temp.scan_seen(id) SELECT id FROM items WHERE +scope = ? AND id >= ? AND id < ?",
                             [.text(scope), .text(prefix), .text(prefix + "\u{10FFFF}")])
                 }
                 let removedAt = Bind.real(date.timeIntervalSince1970)
@@ -215,8 +220,9 @@ public final class Ledger: @unchecked Sendable {
                 } else {
                     try run("UPDATE items SET removed_at = ? WHERE \(unseen)", [removedAt, .text(scope)])
                 }
+                let unseenInRange = "+scope = ? AND +removed_at IS NULL AND id NOT IN (SELECT id FROM temp.scan_seen)"
                 for prefix in idPrefixes where !prefix.isEmpty {
-                    try run("UPDATE items SET removed_at = ? WHERE \(unseen) AND id >= ? AND id < ?",
+                    try run("UPDATE items SET removed_at = ? WHERE \(unseenInRange) AND id >= ? AND id < ?",
                             [removedAt, .text(scope), .text(prefix), .text(prefix + "\u{10FFFF}")])
                 }
                 try exec("DELETE FROM temp.scan_seen")
@@ -471,13 +477,38 @@ public final class Ledger: @unchecked Sendable {
 
     /// Assigned paths whose parent directory is exactly `directory`.
     public func takenPaths(inDirectory directory: String) throws -> Set<String> {
+        try queue.sync { try takenPathsOnQueue(inDirectory: directory) }
+    }
+
+    private func takenPathsOnQueue(inDirectory directory: String) throws -> Set<String> {
+        let prefix = directory.isEmpty ? "" : directory + "/"
+        let all = try query("SELECT path FROM paths WHERE path >= ? AND path < ?",
+                            [.text(prefix), .text(prefix + "\u{10FFFF}")]) { $0.text(0) }
+        // Count UTF-8 bytes, never Characters: the stored text is compared byte for byte.
+        let skip = prefix.utf8.count
+        return Set(all.filter { !$0.utf8.dropFirst(skip).contains(UInt8(ascii: "/")) })
+    }
+
+    /// `path` if no item holds it, otherwise the first free numbered name after it
+    /// ("name (2).ext" and so on). Compared case-insensitively, as the NAS may be, with
+    /// the paths given out in the same folder.
+    public func freePath(_ path: String) throws -> String {
         try queue.sync {
-            let prefix = directory.isEmpty ? "" : directory + "/"
-            let all = try query("SELECT path FROM paths WHERE path >= ? AND path < ?",
-                                [.text(prefix), .text(prefix + "\u{10FFFF}")]) { $0.text(0) }
-            // Count UTF-8 bytes, never Characters: the stored text is compared byte for byte.
-            let skip = prefix.utf8.count
-            return Set(all.filter { !$0.utf8.dropFirst(skip).contains(UInt8(ascii: "/")) })
+            let slash = path.lastIndex(of: "/")
+            let directory = slash.map { String(path[..<$0]) } ?? ""
+            let leaf = slash.map { path[path.index(after: $0)...] } ?? path[...]
+            // A plain ASCII name is looked up on its own in paths_unique, whose NOCASE folds
+            // the same letters lowercased() folds in such a name. Reading the whole folder for
+            // each new file instead made 20,000 new files in one folder take minutes.
+            if leaf.utf8.allSatisfy({ $0 < 0x80 }) {
+                return try Paths.deduplicated(path) { candidate in
+                    try !query("SELECT 1 FROM paths WHERE path = ? COLLATE NOCASE LIMIT 1",
+                               [.text(candidate)]) { $0.int(0) }.isEmpty
+                }
+            }
+            // Any other name is compared as Swift compares it (the case of every letter, and
+            // accents composed or not), which SQLite can't do, so the folder is read.
+            return Paths.deduplicated(path, taken: try takenPathsOnQueue(inDirectory: directory))
         }
     }
 

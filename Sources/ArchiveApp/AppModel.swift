@@ -203,8 +203,8 @@ final class AppModel {
     var attentionFix: AttentionFix? {
         guard overallState == .needsAttention, startupError == nil else { return nil }
         return DisplayRules.attentionFix(activeDestinations.map {
-            (id: $0.id, status: displayStatus(for: $0), problems: problemCount(for: $0.id))
-        })
+            (id: $0.id, name: $0.name, status: displayStatus(for: $0), problems: problemCount(for: $0.id))
+        }, scopes: settings.activeScopes(isPro: isPro))
     }
 
     var overallState: OverallState {

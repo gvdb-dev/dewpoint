@@ -92,6 +92,14 @@ public actor Engine {
     private var recent: [(bytes: Int64, seconds: TimeInterval)] = []
     /// The last count of what is left, and what has been copied since.
     private var progress: [DestinationID: (at: Date, pending: Int, pendingBytes: Int64)] = [:]
+    /// Goes up with each report counted on the engine, so a count made off it that started
+    /// before is dropped rather than put over a newer one.
+    private var reportCounts: [DestinationID: Int] = [:]
+    /// Destinations whose report is being counted off the engine.
+    private var reportsCounting: Set<DestinationID> = []
+    /// Copies that couldn't be read back (and were listed) when "Copied all but N" was
+    /// published, so a recount after dismissing knows how many of the N were those.
+    private var unreadableWhenFinished: [DestinationID: Int] = [:]
     /// For tests: handed to every writer, see `SafeWriter.beforeReadBack`.
     private var beforeReadBack: (@Sendable (URL) throws -> Void)?
     private var stallLimits = StallLimits.standard
@@ -794,29 +802,67 @@ public actor Engine {
 
     /// Recounts what the menu shows beside a destination's status, from the ledger.
     private func refreshReport(for destination: DestinationID) {
+        reportCounts[destination, default: 0] += 1
         let cutoff = now().addingTimeInterval(-Auditor.recheckInterval)
-        guard let counts = try? ledger.scopeCounts(for: destination),
-              let due = try? ledger.auditDueCount(for: destination, before: cutoff),
-              let problems = try? ledger.problemCount(for: destination) else { return }
-        reports[destination] = DestinationReport(scopeCounts: counts, auditDue: due, problemCount: problems,
+        guard let counted = Self.countReport(ledger, destination, before: cutoff) else { return }
+        store(counted, for: destination)
+    }
+
+    /// The same count, off the engine, for during a run: at 300,000 items it takes most of a
+    /// second, which the copy loop and the app's status reads must not wait for. At most one
+    /// at a time per destination.
+    private func refreshReportInBackground(for destination: DestinationID) {
+        guard reportsCounting.insert(destination).inserted else { return }
+        let generation = reportCounts[destination, default: 0]
+        let ledger = ledger
+        let cutoff = now().addingTimeInterval(-Auditor.recheckInterval)
+        Task.detached(priority: .utility) { [weak self] in
+            let counted = Self.countReport(ledger, destination, before: cutoff)
+            await self?.storeCounted(counted, for: destination, generation: generation)
+        }
+    }
+
+    private func storeCounted(_ counted: (counts: [ScopeCount], due: Int, problems: Int)?,
+                              for destination: DestinationID, generation: Int) {
+        reportsCounting.remove(destination)
+        // A count made on the engine meanwhile (a scan or the run ended) is newer.
+        guard let counted, reportCounts[destination, default: 0] == generation else { return }
+        store(counted, for: destination)
+    }
+
+    private func store(_ counted: (counts: [ScopeCount], due: Int, problems: Int), for destination: DestinationID) {
+        reports[destination] = DestinationReport(scopeCounts: counted.counts, auditDue: counted.due,
+                                                 problemCount: counted.problems,
                                                  checksumsError: checksumsErrors[destination])
     }
 
-    /// After problems are dismissed, between runs: a destination left at "Copied all but N"
-    /// is counted again. A copy that couldn't be read back counts as good once its problem
-    /// is dismissed (see `Ledger.unreadableCount`), so with none left it is caught up, as the
-    /// next run would say. An item that failed to copy is still pending, so it stays counted.
-    /// Only ever lowers the count: a run's own status is left to the run.
+    private static func countReport(_ ledger: Ledger, _ destination: DestinationID, before cutoff: Date)
+        -> (counts: [ScopeCount], due: Int, problems: Int)? {
+        guard let counts = try? ledger.scopeCounts(for: destination),
+              let due = try? ledger.auditDueCount(for: destination, before: cutoff),
+              let problems = try? ledger.problemCount(for: destination) else { return nil }
+        return (counts, due, problems)
+    }
+
+    /// After problems are dismissed, with no run or scan going: a destination left at "Copied
+    /// all but N" is counted again. A copy that couldn't be read back counts as good once its
+    /// problem is dismissed (see `Ledger.unreadableCount`), so N goes down by each one
+    /// dismissed, and with nothing left (and nothing new to copy) it is caught up, as the next
+    /// run would say. An item that failed to copy is still pending, so it stays counted; items
+    /// a later scan found never failed, so they don't change N.
     public func recountFinished() {
-        guard !running else { return }
+        guard !running, scanningSources.isEmpty else { return }
         for destination in destinations {
             guard case let .copiedAllBut(failed, lastCopy) = ownStatuses[destination.id],
-                  let stats = try? ledger.stats(for: destination.id),
-                  let unreadable = try? ledger.unreadableCount(for: destination.id) else { continue }
-            let left = stats.pending + unreadable
-            guard left < failed else { continue }
-            publish(left == 0 ? .caughtUp(lastCopy: lastCopy) : .copiedAllBut(failed: left, lastCopy: lastCopy),
-                    for: destination.id)
+                  let before = unreadableWhenFinished[destination.id],
+                  let unreadable = try? ledger.unreadableCount(for: destination.id),
+                  unreadable < before else { continue }
+            let left = failed - (before - unreadable)
+            if left > 0 {
+                publish(.copiedAllBut(failed: left, lastCopy: lastCopy), for: destination.id)
+            } else if let stats = try? ledger.stats(for: destination.id), stats.pending + unreadable == 0 {
+                publish(.caughtUp(lastCopy: lastCopy), for: destination.id)
+            }
         }
     }
 
@@ -832,6 +878,11 @@ public actor Engine {
     /// Every status goes through here, so a source that needs attention stays visible.
     private func publish(_ status: ArchiveStatus, for destination: DestinationID) {
         ownStatuses[destination] = status
+        if case .copiedAllBut = status {
+            unreadableWhenFinished[destination] = try? ledger.unreadableCount(for: destination)
+        } else {
+            unreadableWhenFinished[destination] = nil
+        }
         let previous = statuses[destination]
         if case .needsAttention = status {
             statuses[destination] = status
@@ -841,7 +892,10 @@ public actor Engine {
         if let current = statuses[destination] { onPublish?(destination, current) }
         if let log, let current = statuses[destination], previous.map({ !Self.sameState($0, current) }) ?? true {
             let name = name(of: destination)
-            log("\(name): \(StatusWords.text(current, destination: name, now: now()))")
+            // "See Problems" only when there are some to see (they may all be dismissed).
+            var listed = true
+            if case .copiedAllBut = current { listed = ((try? ledger.problemCount(for: destination)) ?? 1) > 0 }
+            log("\(name): \(StatusWords.text(current, destination: name, now: now(), problemsListed: listed))")
         }
     }
 
@@ -1378,7 +1432,7 @@ public actor Engine {
         guard let stats = try? ledger.stats(for: destination) else { return copyingStatus(pending: 0, pendingBytes: 0) }
         // The ring and source counts at the same pace, so they move during a long copy. Not
         // at the first count of a stretch of copying: a scan's end has just counted them.
-        if progress[destination] != nil { refreshReport(for: destination) }
+        if progress[destination] != nil { refreshReportInBackground(for: destination) }
         progress[destination] = (at: time, pending: stats.pending, pendingBytes: stats.pendingBytes)
         return copyingStatus(pending: stats.pending, pendingBytes: stats.pendingBytes)
     }

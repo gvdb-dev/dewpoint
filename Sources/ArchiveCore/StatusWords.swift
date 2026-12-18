@@ -98,7 +98,7 @@ public enum StatusWords {
         "Checksum file couldn't be written: \(reason)"
     }
 
-    // Attention texts with a fix in reach (see `DisplayRules.fix(forAttention:)`).
+    // Attention texts with a fix in reach (see `DisplayRules.fixes`).
 
     public static let photosAccessOff = "Photos access is off. Turn it on in System Settings."
     public static let photosAccessLimited = "Photos access is limited to some photos. Allow full access in System Settings."

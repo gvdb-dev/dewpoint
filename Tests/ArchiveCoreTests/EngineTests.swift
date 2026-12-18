@@ -2729,7 +2729,8 @@ extension ScanningTests {
             await rig.engine.scanAll()
             await rig.engine.runOnce(full: false)
             guard case .needsAttention(let text) = await rig.status() else { return nil }
-            return DisplayRules.fix(forAttention: text)
+            return DisplayRules.fix(forAttention: text, destinationNames: [rig.destination.name],
+                                    scopes: [rig.source.scope, source.scope])
         }
         let photos = { FakeSource(kinds: [.photo], scope: "pics") }
         let folder = { FakeSource(kinds: [.folderFile], folderName: "Scans", scope: "folder:Scans") }
@@ -2776,6 +2777,59 @@ extension ScanningTests {
         #expect(try rig.ledger.problems(for: "D").count == 1)
     }
 
+    /// Items a later scan found never failed: dismissing the copies that couldn't be read
+    /// leaves "Copied all but N" as it was (not N of the new items), and isn't caught up.
+    @Test func newItemsAreNotCountedAsFailedWhenDismissing() async throws {
+        let rig = try Rig(items: [item("a", daysOld: 1), item("b", daysOld: 2)])
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        rig.clock.set(t0.addingTimeInterval(31 * 86_400))
+        let urls = ["a", "b"].map { rig.root.appendingPathComponent(path(item($0, daysOld: $0 == "a" ? 1 : 2))) }
+        for url in urls { try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: url.path) }
+        defer {
+            for url in urls { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path) }
+        }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .copiedAllBut(failed: 2, lastCopy: t0))
+        // A scan that ended after the run (as in the app, where the run can end first) found one.
+        try rig.ledger.recordScan([item("a", daysOld: 1), item("b", daysOld: 2), item("n", daysOld: 0)],
+                                  scope: "photos", at: t0.addingTimeInterval(31 * 86_400))
+        #expect(try rig.ledger.stats(for: "D").pending == 1)
+        try rig.ledger.dismissProblems(try rig.ledger.problems(for: "D"), for: "D")
+        await rig.engine.recountFinished()
+        #expect(await rig.status() == .copiedAllBut(failed: 2, lastCopy: t0))
+    }
+
+    /// Of "Copied all but 2" (one copy that couldn't be read, one item that failed to copy),
+    /// dismissing the failed one leaves 2; dismissing the unreadable one then leaves 1.
+    @Test func dismissingLowersTheCountOnlyByUnreadableCopies() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        rig.source.beforeExport.set { item in
+            if item.id == "c" { throw SourceError.gone(item.id) }
+        }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        rig.clock.set(t0.addingTimeInterval(31 * 86_400))
+        let url = rig.root.appendingPathComponent(path(item("a", daysOld: 1)))
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: url.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path) }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .copiedAllBut(failed: 2, lastCopy: t0))
+        let problems = try rig.ledger.problems(for: "D")
+        try rig.ledger.dismissProblems(problems.filter { $0.itemID == "c" }, for: "D")
+        await rig.engine.recountFinished()
+        #expect(await rig.status() == .copiedAllBut(failed: 2, lastCopy: t0))
+        try rig.ledger.dismissProblems(problems.filter { $0.itemID == "a" }, for: "D")
+        await rig.engine.recountFinished()
+        #expect(await rig.status() == .copiedAllBut(failed: 1, lastCopy: t0))
+        // The log doesn't point at Problems once none is listed.
+        #expect(!rig.logged.get().last { $0.contains("Copied all but") }!.contains("See Problems"))
+    }
+
     /// An item that failed is still not copied when its problem is dismissed: still
     /// Copied all but 1, tried again on the next run.
     @Test func dismissingAFailedItemLeavesItNotCopied() async throws {
@@ -2799,14 +2853,18 @@ extension ScanningTests {
         defer { rig.cleanUp() }
         let engine = rig.engine, id = rig.destination.id, clock = rig.clock
         let verified = Locked<[String: Int]>([:])
+        let expected = ["a": 0, "b": 1, "c": 2]
         rig.source.duringExport.set { item in
-            let report = await engine.reports[id]
-            verified.update { $0[item.id] = report?.scopeCounts.reduce(0) { $0 + $1.verified } ?? -1 }
+            // Counted off the engine, so it may land a moment after the copy starts.
+            func count() async -> Int { await engine.reports[id]?.scopeCounts.reduce(0) { $0 + $1.verified } ?? -1 }
+            _ = await eventually { await count() == expected[item.id] }
+            let seen = await count()
+            verified.update { $0[item.id] = seen }
             clock.update { $0 = $0.addingTimeInterval(31) }
         }
         await engine.scanAll()
         await engine.runOnce(full: false)
-        #expect(verified.get() == ["a": 0, "b": 1, "c": 2])
+        #expect(verified.get() == expected)
     }
 
     /// Within `progressInterval` the counts are not redone for every file.

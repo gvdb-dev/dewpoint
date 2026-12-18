@@ -124,28 +124,42 @@ public enum AttentionFix: Equatable, Sendable {
 
 extension DisplayRules {
     /// The fix for an attention text, or nil when nothing in reach fixes it (a NAS that keeps
-    /// failing, a scan that failed and is tried again): the row's text says what to do.
-    public static func fix(forAttention text: String) -> AttentionFix? {
-        if text == StatusWords.photosAccessOff || text == StatusWords.photosAccessLimited { return .photosAccess }
-        // Each text with its name left empty: what is around the name.
-        let chooseAgain = StatusWords.chooseAgain("").components(separatedBy: "  ")
-        if chooseAgain.count == 2, text.hasPrefix(chooseAgain[0] + " "), text.hasSuffix(" " + chooseAgain[1]) {
-            return .destinations
+    /// failing, a scan that failed and is tried again): the row's text says what to do. The
+    /// text is compared whole with each text that has a fix, made again from the names of the
+    /// destinations and the scopes of the sources copied, so it can't drift from the engine's.
+    public static func fix(forAttention text: String, destinationNames: [String], scopes: [String]) -> AttentionFix? {
+        fixes(destinationNames: destinationNames, scopes: scopes)[text]
+    }
+
+    /// Every attention text that has a fix, with it.
+    static func fixes(destinationNames: [String], scopes: [String]) -> [String: AttentionFix] {
+        var fixes: [String: AttentionFix] = [
+            StatusWords.photosAccessOff: .photosAccess,
+            StatusWords.photosAccessLimited: .photosAccess,
+            StatusWords.cantRead("the folder"): .sources,
+        ]
+        for name in destinationNames {
+            fixes[StatusWords.chooseAgain(name)] = .destinations
+            fixes[StatusWords.cantBeChecked(name)] = .destinations
         }
-        if text.hasSuffix(StatusWords.cantBeChecked("")) { return .destinations }
-        if text.hasPrefix(String(StatusWords.cantRead("").dropLast())), text.hasSuffix(".") { return .sources }
-        if text.hasSuffix(StatusWords.sourceGone("")) { return .sources }
-        return nil
+        for scope in scopes where scope != "photos" {
+            fixes[StatusWords.cantRead(StatusWords.scopeName(scope))] = .sources
+            fixes[StatusWords.sourceGone(scope)] = .sources
+        }
+        return fixes
     }
 
     /// Where the header's Needs a look leads, from each destination shown (in order) with its
-    /// status and its count of listed problems. A cause with a fix comes first (it holds up
-    /// everything else, and its problems are not listed), then the first destination with
-    /// problems. Nil: nothing to open, so the header isn't a button.
-    public static func attentionFix(_ destinations: [(id: DestinationID, status: ArchiveStatus?, problems: Int)])
-        -> AttentionFix? {
+    /// name, status and count of listed problems, and the scopes of the sources copied. A
+    /// cause with a fix comes first (it holds up everything else, and its problems are not
+    /// listed), then the first destination with problems. Nil: nothing to open, so the header
+    /// isn't a button.
+    public static func attentionFix(
+        _ destinations: [(id: DestinationID, name: String, status: ArchiveStatus?, problems: Int)],
+        scopes: [String]) -> AttentionFix? {
+        let fixes = fixes(destinationNames: destinations.map(\.name), scopes: scopes)
         for destination in destinations {
-            if case .needsAttention(let text) = destination.status, let fix = fix(forAttention: text) { return fix }
+            if case .needsAttention(let text) = destination.status, let fix = fixes[text] { return fix }
         }
         return destinations.first { $0.problems > 0 }.map { .problems($0.id) }
     }

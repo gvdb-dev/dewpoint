@@ -339,47 +339,61 @@ private extension ArchiveStatus {
 /// and the ring show (item 19).
 @Suite struct AttentionFixTests {
     let caughtUp = ArchiveStatus.caughtUp(lastCopy: nil)
+    let scopes = ["photos", "drive", "folder:Scans"]
+
+    func fix(_ text: String) -> AttentionFix? {
+        DisplayRules.fix(forAttention: text, destinationNames: ["Synology", "Disk"], scopes: scopes)
+    }
 
     @Test func textsWithAFix() {
-        #expect(DisplayRules.fix(forAttention: StatusWords.photosAccessOff) == .photosAccess)
-        #expect(DisplayRules.fix(forAttention: StatusWords.photosAccessLimited) == .photosAccess)
-        #expect(DisplayRules.fix(forAttention: StatusWords.cantRead("Scans")) == .sources)
-        #expect(DisplayRules.fix(forAttention: StatusWords.cantRead("iCloud Drive")) == .sources)
-        #expect(DisplayRules.fix(forAttention: StatusWords.sourceGone("folder:Scans")) == .sources)
-        #expect(DisplayRules.fix(forAttention: StatusWords.chooseAgain("Synology")) == .destinations)
-        #expect(DisplayRules.fix(forAttention: StatusWords.cantBeChecked("Synology")) == .destinations)
+        #expect(fix(StatusWords.photosAccessOff) == .photosAccess)
+        #expect(fix(StatusWords.photosAccessLimited) == .photosAccess)
+        #expect(fix(StatusWords.cantRead("Scans")) == .sources)
+        #expect(fix(StatusWords.cantRead("iCloud Drive")) == .sources)
+        #expect(fix(StatusWords.sourceGone("folder:Scans")) == .sources)
+        #expect(fix(StatusWords.chooseAgain("Synology")) == .destinations)
+        #expect(fix(StatusWords.cantBeChecked("Synology")) == .destinations)
         // The same words as the presence check uses.
         if case .needsAttention(let text) = DisplayRules.status(engine: nil, presence: .problem(.stale), phase: .idle,
                                                                 destinationName: "Synology", lastSeen: nil) {
-            #expect(DisplayRules.fix(forAttention: text) == .destinations)
+            #expect(fix(text) == .destinations)
         } else {
             Issue.record("not attention")
         }
     }
 
     @Test func textsWithNoFix() {
-        #expect(DisplayRules.fix(forAttention: StatusWords.checksumsError("disk full")) == nil)
-        #expect(DisplayRules.fix(forAttention: "Copying to Synology keeps timing out. It answers, but doesn't take files.") == nil)
-        #expect(DisplayRules.fix(forAttention: "Copies to Synology don't match after writing. The NAS may have a disk problem.") == nil)
-        #expect(DisplayRules.fix(forAttention: "Couldn't check Scans for new files: no") == nil)
-        #expect(DisplayRules.fix(forAttention: "Photos isn't handing over files just now: x Trying again at the next run.") == nil)
+        #expect(fix(StatusWords.checksumsError("disk full")) == nil)
+        #expect(fix("Copying to Synology keeps timing out. It answers, but doesn't take files.") == nil)
+        #expect(fix("Copies to Synology don't match after writing. The NAS may have a disk problem.") == nil)
+        #expect(fix("Couldn't check Scans for new files: no") == nil)
+        #expect(fix("Photos isn't handing over files just now: x Trying again at the next run.") == nil)
+        // Only whole texts of the destinations and sources set up.
+        #expect(fix(StatusWords.chooseAgain("Other NAS")) == nil)
+        #expect(fix(StatusWords.cantRead("Letters")) == nil)
+        #expect(fix(StatusWords.sourceGone("folder:Letters")) == nil)
+        #expect(fix(StatusWords.chooseAgain("Synology") + " now") == nil)
         // An item's own reason is not a source's.
-        #expect(DisplayRules.fix(forAttention: "Couldn't read it from Photos: x") == nil)
+        #expect(fix("Couldn't read it from Photos: x") == nil)
+    }
+
+    func header(_ rows: [(DestinationID, ArchiveStatus?, Int)]) -> AttentionFix? {
+        DisplayRules.attentionFix(rows.map { (id: $0.0, name: "Disk", status: $0.1, problems: $0.2) }, scopes: scopes)
     }
 
     @Test func theHeaderLeadsToTheFixFirstThenTheProblems() {
         let access = ArchiveStatus.needsAttention(StatusWords.photosAccessOff)
         let again = ArchiveStatus.needsAttention(StatusWords.chooseAgain("Disk"))
         let timeouts = ArchiveStatus.needsAttention("Copying to Disk keeps timing out. It answers, but doesn't take files.")
-        #expect(DisplayRules.attentionFix([("A", caughtUp, 0), ("B", caughtUp, 2)]) == .problems("B"))
-        #expect(DisplayRules.attentionFix([("A", caughtUp, 2), ("B", access, 0)]) == .photosAccess)
-        #expect(DisplayRules.attentionFix([("A", again, 0), ("B", access, 0)]) == .destinations)
-        #expect(DisplayRules.attentionFix([("A", timeouts, 3)]) == .problems("A"))
+        #expect(header([("A", caughtUp, 0), ("B", caughtUp, 2)]) == .problems("B"))
+        #expect(header([("A", caughtUp, 2), ("B", access, 0)]) == .photosAccess)
+        #expect(header([("A", again, 0), ("B", access, 0)]) == .destinations)
+        #expect(header([("A", timeouts, 3)]) == .problems("A"))
         // Nothing to click: the row says what to do.
-        #expect(DisplayRules.attentionFix([("A", timeouts, 0)]) == nil)
-        #expect(DisplayRules.attentionFix([("A", .copiedAllBut(failed: 2, lastCopy: nil), 0)]) == nil)
-        #expect(DisplayRules.attentionFix([("A", nil, 0)]) == nil)
-        #expect(DisplayRules.attentionFix([]) == nil)
+        #expect(header([("A", timeouts, 0)]) == nil)
+        #expect(header([("A", .copiedAllBut(failed: 2, lastCopy: nil), 0)]) == nil)
+        #expect(header([("A", nil, 0)]) == nil)
+        #expect(header([]) == nil)
     }
 
     /// Problems from sources that are off are not listed, as they are not counted: their

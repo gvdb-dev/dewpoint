@@ -926,16 +926,9 @@ private struct Rig {
         await engine.runOnce(full: false)
         #expect(rig.exists(path(b)))
         #expect(await engine.fullChecksDone == [rig.destination.id])
-        // Once only: a file missing later is found by the spot check, not a full check asked for again.
-        try FileManager.default.removeItem(at: rig.root.appendingPathComponent(path(b)))
-        let logged = Locked<[String]>([])
-        let again = Engine(ledger: rig.ledger, sources: [rig.source], destinations: [rig.destination],
-                           resolver: rig.resolver, disk: rig.disk, now: { t0 },
-                           log: { line in logged.update { $0.append(line) } })
-        await again.scanAll()
-        await again.runOnce(full: false)
-        #expect(await engine.fullChecksDone == [rig.destination.id])
-        #expect(logged.get().contains { $0.contains("copies DewPoint made are missing there") })
+        // Once only: the same engine's next run is not a check anyone asked for.
+        await engine.runOnce(full: false)
+        #expect(await engine.fullChecksDone.isEmpty)
     }
 
     @Test func fullChecksDoneAreOnlyThoseAskedForAndOnlyThisRun() async throws {
@@ -2295,6 +2288,66 @@ extension ScanningTests {
             Issue.record("expected waiting, got \(String(describing: await rig.status()))")
             return
         }
+    }
+
+    @Test func oneTimeoutAfterRefusedFilesDoesntStopTheRun() async throws {
+        let refused = (1...5).map { item("p\($0)", daysOld: $0) }
+        let slow = item("t", daysOld: 6)
+        let old = (1...4).map { item("o\($0)", daysOld: 10 + $0) }
+        let rig = try Rig(items: refused + [slow] + old)
+        defer { rig.cleanUp() }
+        await failWrites(rig.engine) { id in
+            id.hasPrefix("p") ? POSIXError(.EIO) : id == "t" ? timedOut() : nil
+        }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(old.allSatisfy { rig.exists(path($0)) })
+        #expect(await rig.status() == .copiedAllBut(failed: 6, lastCopy: t0))
+    }
+
+    @Test func afterTheHardLimitTheNewestAreTriedAgainFirst() async throws {
+        let items = (1...40).map { item("i\($0)", daysOld: $0) }
+        let rig = try Rig(items: items)
+        defer { rig.cleanUp() }
+        await failWrites(rig.engine) { _ in POSIXError(.EIO) }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        rig.source.exported.set([])
+        rig.clock.set(t0.addingTimeInterval(3600))
+        await rig.engine.runOnce(full: false)
+        // Not walking on to i26...i50: the same newest ones again.
+        #expect(rig.source.exported.get().first == "i1")
+        #expect(!rig.source.exported.get().contains("i26"))
+    }
+
+    @Test func fullAmongOtherErrorsStillSaysFull() async throws {
+        let items = (1...7).map { item("i\($0)", daysOld: $0) }
+        let rig = try Rig(items: items)
+        defer { rig.cleanUp() }
+        await failWrites(rig.engine) { id in ["i1", "i3", "i5"].contains(id) ? POSIXError(.ENOSPC) : POSIXError(.EIO) }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        guard case .needsAttention(let text) = await rig.status() else {
+            Issue.record("expected needsAttention, got \(String(describing: await rig.status()))")
+            return
+        }
+        #expect(text.hasSuffix("Is it full?"))
+        #expect(rig.source.exported.get().count == 5)
+    }
+
+    @Test func spotCheckStartsAFullCheckAtMostDaily() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        for hour in 1...2 {
+            for i in threeItems() { try? FileManager.default.removeItem(at: rig.root.appendingPathComponent(path(i))) }
+            rig.clock.set(t0.addingTimeInterval(Double(hour) * 3600))
+            await rig.engine.scanAll()
+            await rig.engine.runOnce(full: false)
+            #expect(threeItems().allSatisfy { rig.exists(path($0)) })
+        }
+        #expect(rig.logged.get().filter { $0.hasSuffix("so checking every copy") }.count == 1)
     }
 
     @Test func missingCopiesAreFoundOnANormalRun() async throws {

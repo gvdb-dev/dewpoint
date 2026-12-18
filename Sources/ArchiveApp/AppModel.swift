@@ -346,12 +346,16 @@ final class AppModel {
         guard let ledger else { return }
         var anyCaughtUp = false
         for destination in activeDestinations {
+            // Only failed items left still means the run got to the end: the ledger is backed up.
+            if case .copiedAllBut = statuses[destination.id] { anyCaughtUp = true }
             guard case .caughtUp = statuses[destination.id] else { continue }
             anyCaughtUp = true
             let id = destination.id
             let facts = await Task.detached { () -> (lastCopy: Date?, pending: Int)? in
                 guard let stats = try? ledger.stats(for: id) else { return nil }
-                return (lastCopy: (try? ledger.lastCopy(for: id)) ?? nil, pending: stats.pending)
+                // A copy that couldn't be read back is not safe yet, whatever the status says.
+                let unreadable = (try? ledger.unreadableCount(for: id)) ?? 0
+                return (lastCopy: (try? ledger.lastCopy(for: id)) ?? nil, pending: stats.pending + unreadable)
             }.value
             guard let facts else { continue }
             let copied = (facts.lastCopy ?? .distantPast) >= started ? 1 : 0

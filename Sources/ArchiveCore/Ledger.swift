@@ -108,6 +108,8 @@ public final class Ledger: @unchecked Sendable {
                 CREATE INDEX IF NOT EXISTS items_scope ON items(scope, last_seen);
                 """)
             try migrate()
+            // Only an index, so no new schema version: a ledger with it still opens in 1.0.
+            try exec("CREATE INDEX IF NOT EXISTS copies_problems ON copies(destination) WHERE last_error IS NOT NULL")
         } catch {
             sqlite3_close(handle)
             db = nil
@@ -300,28 +302,43 @@ public final class Ledger: @unchecked Sendable {
     // MARK: Copying
 
     /// Not removed at the source, and either never copied to this destination or copied
-    /// with a different fingerprint. Newest first, but items with a problem here after the
-    /// rest, so a few that always fail don't hold up the others. Items of the scopes in
-    /// `excluding` are left out (sources that can't be read just now).
+    /// with a different fingerprint. Newest first; with `problemsLast`, items with a problem
+    /// here come after the rest, so a few that always fail don't hold up the others. Items
+    /// of the scopes in `excluding` are left out (sources that can't be read just now).
     public func pending(for destination: DestinationID, limit: Int,
-                        excluding scopes: Set<String> = []) throws -> [SourceItem] {
+                        excluding scopes: Set<String> = [], problemsLast: Bool = true) throws -> [SourceItem] {
         try queue.sync {
             let sorted = scopes.sorted()
             let marks = Array(repeating: "?", count: sorted.count).joined(separator: ", ")
-            return try query("""
-                SELECT i.id, i.kind, i.scope, i.name, i.grp, i.date, i.size, i.fingerprint
-                FROM items i LEFT JOIN copies c
-                  ON c.item_id = i.id AND c.kind = i.kind AND c.destination = ?
-                WHERE i.removed_at IS NULL AND (c.fingerprint IS NULL OR c.fingerprint != i.fingerprint)
-                  \(sorted.isEmpty ? "" : "AND i.scope NOT IN (\(marks))")
-                ORDER BY c.last_error IS NOT NULL, i.date DESC, i.id
-                LIMIT ?
-                """, [.text(destination)] + sorted.map(Bind.text) + [.int(Int64(limit))]) { row in
+            let notIn = sorted.isEmpty ? "" : "AND i.scope NOT IN (\(marks))"
+            func row(_ row: Row) -> SourceItem {
                 SourceItem(id: row.text(0), kind: ItemKind(rawValue: row.text(1)) ?? .photo,
                            scope: row.text(2), name: row.text(3), group: row.optionalText(4),
                            date: Date(timeIntervalSince1970: row.real(5)), size: row.int(6),
                            fingerprint: row.text(7))
             }
+            // Walks the items_pending index newest first and stops at the limit.
+            let first = try query("""
+                SELECT i.id, i.kind, i.scope, i.name, i.grp, i.date, i.size, i.fingerprint
+                FROM items i LEFT JOIN copies c
+                  ON c.item_id = i.id AND c.kind = i.kind AND c.destination = ?
+                WHERE i.removed_at IS NULL AND (c.fingerprint IS NULL OR c.fingerprint != i.fingerprint)
+                  \(problemsLast ? "AND c.last_error IS NULL" : "") \(notIn)
+                ORDER BY i.date DESC, i.id
+                LIMIT ?
+                """, [.text(destination)] + sorted.map(Bind.text) + [.int(Int64(limit))], row)
+            guard problemsLast, first.count < limit else { return first }
+            // Then those with a problem, found through the copies_problems index.
+            let rest = try query("""
+                SELECT i.id, i.kind, i.scope, i.name, i.grp, i.date, i.size, i.fingerprint
+                FROM copies c JOIN items i ON c.item_id = i.id AND c.kind = i.kind
+                WHERE c.destination = ? AND c.last_error IS NOT NULL
+                  AND i.removed_at IS NULL AND (c.fingerprint IS NULL OR c.fingerprint != i.fingerprint)
+                  \(notIn)
+                ORDER BY i.date DESC, i.id
+                LIMIT ?
+                """, [.text(destination)] + sorted.map(Bind.text) + [.int(Int64(limit - first.count))], row)
+            return first + rest
         }
     }
 
@@ -562,12 +579,13 @@ public final class Ledger: @unchecked Sendable {
 
     /// Copies of the current version that the last audit could not read and whose problem
     /// is still listed: not known to be good, so not caught up. A dismissed one counts as good.
+    /// Items gone from the source count too: their copy may be the only one left.
     public func unreadableCount(for destination: DestinationID) throws -> Int {
         try queue.sync {
             Int(try query("""
                 SELECT COUNT(*) FROM copies c JOIN items i ON c.item_id = i.id AND c.kind = i.kind
                 WHERE c.destination = ? AND c.audit_ok = 0 AND c.last_error IS NOT NULL
-                  AND c.fingerprint = i.fingerprint AND i.removed_at IS NULL
+                  AND c.fingerprint = i.fingerprint
                 """, [.text(destination)]) { $0.int(0) }.first ?? 0)
         }
     }

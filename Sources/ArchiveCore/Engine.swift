@@ -91,6 +91,11 @@ public actor Engine {
     private var onPublish: (@Sendable (DestinationID, ArchiveStatus) -> Void)?
     /// Why `SHA256SUMS` could not be written at a destination's last try.
     private var checksumsErrors: [DestinationID: String] = [:]
+    /// Destinations whose last run stopped at `itemFailureLimit`: their next run tries the
+    /// newest items first again, failed or not, rather than walking on through the library.
+    private var hitItemFailureLimit: Set<DestinationID> = []
+    /// When a spot check last started a check of every copy, per destination.
+    private var lastSpotFullCheck: [DestinationID: Date] = [:]
     /// Destinations whose every copy is checked in the next run that reaches them, as in a
     /// full run (one chosen again).
     private var fullChecksDue: Set<DestinationID>
@@ -554,11 +559,16 @@ public actor Engine {
             log?("Checking copies at \(destination.name) stopped: \(Self.shortReason(error))")
             var failedBefore = 0
             if case .copiedAllBut(let failed, _) = caughtUp { failedBefore = failed }
-            if let stats = try? ledger.stats(for: destination.id), stats.pending > failedBefore {
+            let unreadable = (try? ledger.unreadableCount(for: destination.id)) ?? 0
+            // A copy it couldn't read isn't caught up either.
+            if let stats = try? ledger.stats(for: destination.id), stats.pending + unreadable > failedBefore {
                 if case WriteError.destinationGone = error {
                     publish(.waiting(lastSeen: lastSeen[destination.id]), for: destination.id)
-                } else {
+                } else if stats.pending > failedBefore {
                     publish(copyingStatus(for: destination.id), for: destination.id)
+                } else {
+                    let lastCopy = (try? ledger.lastCopy(for: destination.id)) ?? nil
+                    publish(.copiedAllBut(failed: stats.pending + unreadable, lastCopy: lastCopy), for: destination.id)
                 }
             }
             return
@@ -570,7 +580,7 @@ public actor Engine {
             } else {
                 publish(status, for: destination.id)
             }
-        } else if !halted, let stats = try? ledger.stats(for: destination.id),
+        } else if !halted, checksumsErrors[destination.id] == nil, let stats = try? ledger.stats(for: destination.id),
                   let count = try? ledger.unreadableCount(for: destination.id) {
             // What was published came before the audit: a copy it couldn't read (or could
             // again) changes it.
@@ -782,9 +792,18 @@ public actor Engine {
         }
 
         var checkAll = full || fullChecksDue.contains(destination.id)
-        if !checkAll, spotCheckFindsMissing(destination, root: root) {
-            log?("\(destination.name): copies DewPoint made are missing there, so checking every copy")
-            checkAll = true
+        if !checkAll {
+            let missing = spotCheckMissing(destination, root: root)
+            if !missing.isEmpty {
+                queueMissing(missing, at: destination)
+                // A check that is cut short (an unreadable folder) would stop at the same place
+                // every run, so one started this way runs at most once a day.
+                if now().timeIntervalSince(lastSpotFullCheck[destination.id] ?? .distantPast) >= 86_400 {
+                    lastSpotFullCheck[destination.id] = now()
+                    log?("\(destination.name): copies DewPoint made are missing there, so checking every copy")
+                    checkAll = true
+                }
+            }
         }
         if checkAll {
             publish(.checking, for: destination.id)
@@ -802,7 +821,10 @@ public actor Engine {
         // Items tried in this run that failed; not tried again in it.
         var skipped: Set<ItemKey> = []
         var failuresInARow = 0
+        var timeoutsInARow = 0
+        var fullInStreak = false
         var verifyFailures = 0
+        let problemsLast = hitItemFailureLimit.remove(destination.id) == nil
         while !stopRequested {
             let batch: [SourceItem]
             do {
@@ -811,7 +833,7 @@ public actor Engine {
                 // as problems.
                 let blocked = Set(sourceProblems.keys.map { sources[$0].scope })
                 batch = try ledger.pending(for: destination.id, limit: Self.batchSize + skipped.count,
-                                           excluding: blocked)
+                                           excluding: blocked, problemsLast: problemsLast)
                     .filter { !skipped.contains(ItemKey($0)) }
             } catch {
                 break
@@ -832,6 +854,8 @@ public actor Engine {
                 switch await copy(item, to: destination.id, with: writer, verifyFailures: &verifyFailures) {
                 case .copied:
                     failuresInARow = 0
+                    timeoutsInARow = 0
+                    fullInStreak = false
                     if let last = progress[destination.id] {
                         progress[destination.id] = (at: last.at, pending: max(0, last.pending - 1),
                                                     pendingBytes: max(0, last.pendingBytes - item.size))
@@ -855,10 +879,13 @@ public actor Engine {
                     skipped.insert(ItemKey(item))
                     recordProblem(item, at: destination.id, Self.shortReason(error))
                     failuresInARow += 1
-                    if case WriteError.destinationFull = error, failuresInARow >= Self.failureLimit {
+                    if case WriteError.destinationFull = error { fullInStreak = true }
+                    // A full NAS still takes the tiny probe file, so the probe can't tell.
+                    if fullInStreak, failuresInARow >= Self.failureLimit {
                         return .needsAttention("Copying to \(destination.name) keeps failing: \(Self.shortReason(error)). Is it full?")
                     }
                     if failuresInARow >= Self.itemFailureLimit {
+                        hitItemFailureLimit.insert(destination.id)
                         return .needsAttention("Copying to \(destination.name) keeps failing: \(Self.shortReason(error)).")
                     }
                     if failuresInARow % Self.failureLimit == 0 {
@@ -878,8 +905,8 @@ public actor Engine {
                     skipped.insert(ItemKey(item))
                     recordProblem(item, at: destination.id, "Timed out while copying.")
                     // A NAS that answers the probe but never takes a write must not be tried for ever.
-                    failuresInARow += 1
-                    if failuresInARow >= Self.failureLimit {
+                    timeoutsInARow += 1
+                    if timeoutsInARow >= Self.failureLimit {
                         return .needsAttention("Copying to \(destination.name) keeps timing out. It answers, but doesn't take files.")
                     }
                 }
@@ -1104,17 +1131,33 @@ public actor Engine {
         return .done
     }
 
-    /// Whether any of a few copies is plainly missing (ENOENT) while the root is there. Any
-    /// other error is no answer: the run goes on as usual, and the next run looks again.
-    private func spotCheckFindsMissing(_ destination: Destination, root: URL) -> Bool {
+    /// Which of a few copies are plainly missing (ENOENT) while the root is there. Any other
+    /// error is no answer (none): the run goes on as usual, and the next run looks again.
+    private func spotCheckMissing(_ destination: Destination, root: URL) -> [String] {
         guard let paths = try? ledger.spotCheckPaths(for: destination.id, newest: Self.spotCheckNewest,
-                                                     random: Self.spotCheckRandom) else { return false }
+                                                     random: Self.spotCheckRandom) else { return [] }
         do {
-            for path in paths where try !fileExists(root.appendingPathComponent(path)) {
-                return try fileExists(root)
+            let missing = try paths.filter { try !fileExists(root.appendingPathComponent($0)) }
+            return try missing.isEmpty || !fileExists(root) ? [] : missing
+        } catch {
+            return []
+        }
+    }
+
+    /// Marks copies found missing: copied again, or if gone from the source, listed.
+    private func queueMissing(_ paths: [String], at destination: Destination) {
+        for path in paths {
+            let removed = (try? ledger.isRemovedAtSource(relativePath: path, for: destination.id)) ?? false
+            do {
+                try ledger.markAudited(relativePath: path, for: destination.id, ok: false,
+                                       reason: Auditor.missingReason(removedAtSource: removed), at: now())
+            } catch {
+                log?("Missing at \(destination.name), and couldn't record it: \(path): \(Self.shortReason(error))")
+                continue
             }
-        } catch {}
-        return false
+            log?(removed ? "Missing at \(destination.name), no longer in the source, so not copied again: \(path)"
+                         : "Missing at \(destination.name), copying it again: \(path)")
+        }
     }
 
     /// Asked when the full check runs into something odd. Either way the check stops.

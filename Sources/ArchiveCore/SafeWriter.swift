@@ -13,6 +13,8 @@ public enum WriteError: Error, Equatable {
     case destinationGone
     case sizeMismatch(expected: Int64, got: Int64)
     case io(String)
+    /// The destination's disk (or the user's quota on it) is full.
+    case destinationFull(String)
     /// The bytes read back from the destination are not the bytes the source gave.
     case verifyFailed
     /// The destination can't be read with caching off, so a copy can't be checked there.
@@ -244,7 +246,22 @@ public struct SafeWriter: Sendable {
     private func failure(_ error: Error) -> Error {
         if !rootExists() || Self.isNetworkLoss(error) { return WriteError.destinationGone }
         if error is WriteError || error is CancellationError || error is SourceReadError { return error }
-        return error is POSIXError || error is CocoaError ? WriteError.io(error.localizedDescription) : error
+        guard error is POSIXError || error is CocoaError else { return error }
+        if Self.isDiskFull(error) { return WriteError.destinationFull(error.localizedDescription) }
+        return WriteError.io(error.localizedDescription)
+    }
+
+    /// True if the error, or any error under it, says the disk or the quota is full.
+    static func isDiskFull(_ error: Error) -> Bool {
+        var current: NSError? = error as NSError
+        var depth = 0
+        while let nsError = current, depth < 16 {
+            if nsError.domain == NSPOSIXErrorDomain, [Int(ENOSPC), Int(EDQUOT)].contains(nsError.code) { return true }
+            if nsError.domain == NSCocoaErrorDomain, nsError.code == NSFileWriteOutOfSpaceError { return true }
+            current = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
+            depth += 1
+        }
+        return false
     }
 
     private static let networkLossCodes: Set<Int> = [

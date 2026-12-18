@@ -300,8 +300,9 @@ public final class Ledger: @unchecked Sendable {
     // MARK: Copying
 
     /// Not removed at the source, and either never copied to this destination or copied
-    /// with a different fingerprint. Newest first. Items of the scopes in `excluding` are
-    /// left out (sources that can't be read just now).
+    /// with a different fingerprint. Newest first, but items with a problem here after the
+    /// rest, so a few that always fail don't hold up the others. Items of the scopes in
+    /// `excluding` are left out (sources that can't be read just now).
     public func pending(for destination: DestinationID, limit: Int,
                         excluding scopes: Set<String> = []) throws -> [SourceItem] {
         try queue.sync {
@@ -313,7 +314,7 @@ public final class Ledger: @unchecked Sendable {
                   ON c.item_id = i.id AND c.kind = i.kind AND c.destination = ?
                 WHERE i.removed_at IS NULL AND (c.fingerprint IS NULL OR c.fingerprint != i.fingerprint)
                   \(sorted.isEmpty ? "" : "AND i.scope NOT IN (\(marks))")
-                ORDER BY i.date DESC, i.id
+                ORDER BY c.last_error IS NOT NULL, i.date DESC, i.id
                 LIMIT ?
                 """, [.text(destination)] + sorted.map(Bind.text) + [.int(Int64(limit))]) { row in
                 SourceItem(id: row.text(0), kind: ItemKind(rawValue: row.text(1)) ?? .photo,

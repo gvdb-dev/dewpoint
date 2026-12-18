@@ -17,6 +17,9 @@ public actor Engine {
     /// Write failures (or timed-out copies) in a row, with no success between, that stop a
     /// destination's run. Failures on the source side don't count.
     static let failureLimit = 5
+    /// Write failures in a row that stop a run even though the destination still takes the
+    /// probe file after each `failureLimit` of them: past this, it is not just a few files.
+    public static let itemFailureLimit = 25
     /// Copies that read back wrong, in one run of a destination, that stop it.
     static let verifyFailureLimit = 3
     /// The most time one caught-up run spends checking copies, so new copies and other
@@ -829,8 +832,19 @@ public actor Engine {
                     skipped.insert(ItemKey(item))
                     recordProblem(item, at: destination.id, Self.shortReason(error))
                     failuresInARow += 1
-                    if failuresInARow >= Self.failureLimit {
+                    if case WriteError.destinationFull = error, failuresInARow >= Self.failureLimit {
                         return .needsAttention("Copying to \(destination.name) keeps failing: \(Self.shortReason(error)). Is it full?")
+                    }
+                    if failuresInARow >= Self.itemFailureLimit {
+                        return .needsAttention("Copying to \(destination.name) keeps failing: \(Self.shortReason(error)).")
+                    }
+                    if failuresInARow % Self.failureLimit == 0 {
+                        // The destination, or just these files (a name the share refuses)? The
+                        // resolver writes a probe file: if that works, the rest are tried.
+                        if case .failure(let problem) = await resolver.resolve(destination) {
+                            return problemStatus(problem, destination)
+                        }
+                        log?("\(destination.name) still takes files, so carrying on with the rest")
                     }
                 case .destinationGone:
                     // A network error can come from the source too (iCloud timing out), so ask
@@ -1136,7 +1150,10 @@ public actor Engine {
 
     private static func shortReason(_ error: Error) -> String {
         let text: String
-        if case WriteError.io(let message) = error { text = message } else { text = error.localizedDescription }
+        switch error {
+        case WriteError.io(let message), WriteError.destinationFull(let message): text = message
+        default: text = error.localizedDescription
+        }
         return String(text.prefix(80))
     }
 

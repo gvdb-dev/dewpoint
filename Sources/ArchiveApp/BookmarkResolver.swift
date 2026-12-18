@@ -99,8 +99,9 @@ final class BookmarkResolver: DestinationResolver, @unchecked Sendable {
             url = try URL(resolvingBookmarkData: d.bookmark, options: [.withSecurityScope],
                           relativeTo: nil, bookmarkDataIsStale: &stale)
         } catch {
-            log("\(d.name): bookmark didn't resolve: \(Self.describe(error))")
-            return .failure(.away)
+            let problem = DestinationProblem.unresolved(d.bookmark, error: error)
+            log("\(d.name): bookmark didn't resolve: \(Self.describe(error)), counted as \(problem)")
+            return .failure(problem)
         }
         let root = startAccess(url, for: d)
         if stale {

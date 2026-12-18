@@ -88,7 +88,7 @@ First release.
 | Family Sharing | Off |
 | Display name [35] | DewPoint Pro |
 | Description [55] | More destinations, and other folders on your Mac |
-| Review screenshot | `AppStore/Review/pro.png` (taken 18 Dec, 1280 x 800) |
+| Review screenshot | `AppStore/Review/pro.png` (retaken 18 Dec after the redesign, 1280 x 800) |
 
 The review screenshot shows where Pro is bought. It is not made by `Scripts/make-screenshots.sh`,
 because only the App Store build sells Pro. Take it from that build run from Xcode (its scheme uses

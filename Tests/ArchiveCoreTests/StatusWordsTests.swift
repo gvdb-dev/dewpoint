@@ -25,6 +25,18 @@ import Testing
         #expect(DisplayRules.presence(from: .copiedAllBut(failed: 1, lastCopy: nil)) == .present)
     }
 
+    /// With every problem dismissed there is nothing to see in Problems: the words say what happens instead.
+    @Test func copiedAllButWithNothingListed() {
+        let status = ArchiveStatus.copiedAllBut(failed: 3, lastCopy: nil)
+        #expect(StatusWords.text(status, destination: "Synology", now: now, problemsListed: false)
+                == "Copied all but 3. They're tried again on the next run.")
+        #expect(StatusWords.text(status, destination: "Synology", now: now, problemsListed: true)
+                == "Copied all but 3. See Problems.")
+        // Only that state changes.
+        #expect(StatusWords.text(.caughtUp(lastCopy: nil), destination: "Synology", now: now, problemsListed: false)
+                == StatusWords.caughtUp)
+    }
+
     @Test func checking() {
         #expect(words(.checking) == "Checking for new files\u{2026}")
         #expect(!words(.checking).contains("..."))

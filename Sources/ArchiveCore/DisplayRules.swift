@@ -50,7 +50,7 @@ public enum DisplayRules {
         switch presence {
         case .problem:
             // The engine's own words for the same thing.
-            return .needsAttention("Choose the folder on \(destinationName) again")
+            return .needsAttention(StatusWords.chooseAgain(destinationName))
         case .away:
             switch engine {
             case .needsAttention, .waiting: return engine
@@ -107,6 +107,54 @@ public enum DisplayRules {
     public static func reached(lastSeen: Date?, runStarted: Date) -> Bool {
         guard let lastSeen else { return false }
         return lastSeen >= runStarted
+    }
+}
+
+/// Where Needs a look leads: the place that fixes its cause.
+public enum AttentionFix: Equatable, Sendable {
+    /// The Problems window for this destination, which has problems listed.
+    case problems(DestinationID)
+    /// System Settings, Privacy, Photos: access is off or limited.
+    case photosAccess
+    /// DewPoint's settings, Sources: a source folder (or iCloud Drive) can't be read or found.
+    case sources
+    /// DewPoint's settings, Destinations: a destination folder to choose again (or another).
+    case destinations
+}
+
+extension DisplayRules {
+    /// The fix for an attention text, or nil when nothing in reach fixes it (a NAS that keeps
+    /// failing, a scan that failed and is tried again): the row's text says what to do.
+    public static func fix(forAttention text: String) -> AttentionFix? {
+        if text == StatusWords.photosAccessOff || text == StatusWords.photosAccessLimited { return .photosAccess }
+        // Each text with its name left empty: what is around the name.
+        let chooseAgain = StatusWords.chooseAgain("").components(separatedBy: "  ")
+        if chooseAgain.count == 2, text.hasPrefix(chooseAgain[0] + " "), text.hasSuffix(" " + chooseAgain[1]) {
+            return .destinations
+        }
+        if text.hasSuffix(StatusWords.cantBeChecked("")) { return .destinations }
+        if text.hasPrefix(String(StatusWords.cantRead("").dropLast())), text.hasSuffix(".") { return .sources }
+        if text.hasSuffix(StatusWords.sourceGone("")) { return .sources }
+        return nil
+    }
+
+    /// Where the header's Needs a look leads, from each destination shown (in order) with its
+    /// status and its count of listed problems. A cause with a fix comes first (it holds up
+    /// everything else, and its problems are not listed), then the first destination with
+    /// problems. Nil: nothing to open, so the header isn't a button.
+    public static func attentionFix(_ destinations: [(id: DestinationID, status: ArchiveStatus?, problems: Int)])
+        -> AttentionFix? {
+        for destination in destinations {
+            if case .needsAttention(let text) = destination.status, let fix = fix(forAttention: text) { return fix }
+        }
+        return destinations.first { $0.problems > 0 }.map { .problems($0.id) }
+    }
+
+    /// The problems to list: those from sources still copied, as the header counts them. A
+    /// source that is off has its items marked removed and counts nowhere else; turning it
+    /// on again brings its problems back.
+    public static func listed(_ problems: [ItemProblem], activeScopes: Set<String>) -> [ItemProblem] {
+        problems.filter { activeScopes.contains($0.scope) }
     }
 }
 

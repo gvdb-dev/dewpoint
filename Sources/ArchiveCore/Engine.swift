@@ -56,7 +56,8 @@ public actor Engine {
     private let log: (@Sendable (String) -> Void)?
 
     public private(set) var statuses: [DestinationID: ArchiveStatus] = [:]
-    /// How complete each destination's copy is, refreshed after each scan and each run.
+    /// How complete each destination's copy is, refreshed after each scan and each run, and
+    /// every `progressInterval` while copying.
     public private(set) var reports: [DestinationID: DestinationReport] = [:]
     /// Each destination's own status, before any source problem is laid over it.
     private var ownStatuses: [DestinationID: ArchiveStatus] = [:]
@@ -381,7 +382,7 @@ public actor Engine {
             sourceProblems[index] = Self.limitedAccessMessage
         } catch SourceError.gone {
             // The source's folder isn't there: say so, rather than quietly copying nothing new.
-            sourceProblems[index] = "\(StatusWords.scopeName(source.scope)) can't be found. Was it moved or renamed?"
+            sourceProblems[index] = StatusWords.sourceGone(source.scope)
         } catch is CancellationError {
             // Stopped: what the ledger knew is kept, and so is any problem the source had.
             log?("\(name): \(kind) stopped after \(Self.itemCount(recorder.count)); nothing marked removed")
@@ -655,7 +656,7 @@ public actor Engine {
     private func problemStatus(_ problem: DestinationProblem, _ destination: Destination) -> ArchiveStatus {
         switch problem {
         case .away: return .waiting(lastSeen: lastSeen[destination.id])
-        case .stale, .accessDenied: return .needsAttention("Choose the folder on \(destination.name) again")
+        case .stale, .accessDenied: return .needsAttention(StatusWords.chooseAgain(destination.name))
         }
     }
 
@@ -778,6 +779,24 @@ public actor Engine {
               let problems = try? ledger.problemCount(for: destination) else { return }
         reports[destination] = DestinationReport(scopeCounts: counts, auditDue: due, problemCount: problems,
                                                  checksumsError: checksumsErrors[destination])
+    }
+
+    /// After problems are dismissed, between runs: a destination left at "Copied all but N"
+    /// is counted again. A copy that couldn't be read back counts as good once its problem
+    /// is dismissed (see `Ledger.unreadableCount`), so with none left it is caught up, as the
+    /// next run would say. An item that failed to copy is still pending, so it stays counted.
+    /// Only ever lowers the count: a run's own status is left to the run.
+    public func recountFinished() {
+        guard !running else { return }
+        for destination in destinations {
+            guard case let .copiedAllBut(failed, lastCopy) = ownStatuses[destination.id],
+                  let stats = try? ledger.stats(for: destination.id),
+                  let unreadable = try? ledger.unreadableCount(for: destination.id) else { continue }
+            let left = stats.pending + unreadable
+            guard left < failed else { continue }
+            publish(left == 0 ? .caughtUp(lastCopy: lastCopy) : .copiedAllBut(failed: left, lastCopy: lastCopy),
+                    for: destination.id)
+        }
     }
 
     /// Lets the current file finish, then stops the run.
@@ -1333,6 +1352,9 @@ public actor Engine {
             return copyingStatus(pending: last.pending, pendingBytes: last.pendingBytes)
         }
         guard let stats = try? ledger.stats(for: destination) else { return copyingStatus(pending: 0, pendingBytes: 0) }
+        // The ring and source counts at the same pace, so they move during a long copy. Not
+        // at the first count of a stretch of copying: a scan's end has just counted them.
+        if progress[destination] != nil { refreshReport(for: destination) }
         progress[destination] = (at: time, pending: stats.pending, pendingBytes: stats.pendingBytes)
         return copyingStatus(pending: stats.pending, pendingBytes: stats.pendingBytes)
     }
@@ -1368,7 +1390,7 @@ public actor Engine {
     }
 
     private static func cachingUnsupportedStatus(_ destination: Destination) -> ArchiveStatus {
-        .needsAttention("\(destination.name) can't be checked after copying, so DewPoint won't copy to it. Try a different share.")
+        .needsAttention(StatusWords.cantBeChecked(destination.name))
     }
 
     private var currentSourceProblem: String? {
@@ -1391,13 +1413,13 @@ public actor Engine {
         return String(text.prefix(80))
     }
 
-    static let limitedAccessMessage = "Photos access is limited to some photos. Allow full access in System Settings."
+    static let limitedAccessMessage = StatusWords.photosAccessLimited
 
     private static func accessMessage(for source: any Source) -> String {
         if source.kinds.contains(.photo) || source.kinds.contains(.sharedPhoto) {
-            return "Photos access is off. Turn it on in System Settings."
+            return StatusWords.photosAccessOff
         }
-        if let folderName = source.folderName { return "Can't read \(folderName)." }
-        return source.kinds.contains(.driveFile) ? "Can't read iCloud Drive." : "Can't read the folder."
+        if let folderName = source.folderName { return StatusWords.cantRead(folderName) }
+        return StatusWords.cantRead(source.kinds.contains(.driveFile) ? "iCloud Drive" : "the folder")
     }
 }

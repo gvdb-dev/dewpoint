@@ -73,6 +73,14 @@ public struct ScopeCount: Equatable, Sendable {
         }
     }
 
+    /// The share of every source's items copied and verified, or nil when there is nothing
+    /// to copy (an empty source isn't 0% done).
+    public static func completion(_ counts: [ScopeCount]) -> Double? {
+        let total = counts.reduce(0) { $0 + $1.total }
+        guard total > 0 else { return nil }
+        return Double(counts.reduce(0) { $0 + $1.verified }) / Double(total)
+    }
+
     public static func grouped(_ n: Int) -> String {
         let formatter = NumberFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")

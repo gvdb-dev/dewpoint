@@ -145,6 +145,24 @@ import Testing
         print("full check on a slow NAS: status \(status) s, stop \(stop) s")
     }
 
+    /// What the menu shows beside a destination (the ring, source counts, copies due a check,
+    /// problems), counted at a library of 300,000. A run counts it again every
+    /// `progressInterval` (30 s), so it must stay a small share of that.
+    @Test(.timeLimit(.minutes(5))) func reportOfALibrary() async throws {
+        let scale = try ScaleLedger(photos: 250_000, drive: 50_000, copiedTo: ["A"], pending: 1_000)
+        let engine = Engine(ledger: scale.ledger, sources: [],
+                            destinations: [Destination(id: "A", name: "NAS", bookmark: Data())],
+                            resolver: FakeResolver(.failure(.away)), disk: FakeDisk(1_000_000_000_000),
+                            now: { [t0] in t0 })
+        await engine.refreshReports()
+        let time = try await seconds { await engine.refreshReports() }
+        #expect(time < 3, "took \(time) s")
+        let counts = await engine.reports["A"]?.scopeCounts ?? []
+        #expect(counts.reduce(0) { $0 + $1.total } == 300_000)
+        #expect(counts.reduce(0) { $0 + $1.verified } == 299_000)
+        print("report of a library: \(time) s")
+    }
+
     /// Album lists for 100 albums of 1,000 photos each, of a library of 200,000: their
     /// photos' paths are looked up together, not one query per photo (1.6 s here before,
     /// 0.55 s after, most of it writing the lists).

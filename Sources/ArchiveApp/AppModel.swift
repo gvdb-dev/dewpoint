@@ -38,8 +38,8 @@ final class AppModel {
     private(set) var statuses: [DestinationID: ArchiveStatus] = [:]
     private(set) var reports: [DestinationID: DestinationReport] = [:]
     private(set) var presence: [DestinationID: Presence] = [:]
-    /// Problems at each destination from sources still copied (the menu bar icon counts
-    /// only these; the list keeps them all).
+    /// Problems at each destination from sources still copied: the menu bar icon counts
+    /// only these, and the Problems window lists only these.
     private(set) var activeProblemCounts: [DestinationID: Int] = [:]
     private(set) var phase: RunPhase = .idle
     var isRunning: Bool { phase != .idle }
@@ -53,6 +53,9 @@ final class AppModel {
     private(set) var problems: [ItemProblem] = []
     /// While the list is read from the ledger (which can wait behind a long scan).
     private(set) var problemsLoading = false
+    /// The settings tab to show when the settings window opens or comes forward (Needs a
+    /// look leads there); the window takes it and clears it.
+    var settingsTabWanted: SettingsTab?
 
     let log: ActivityLog
     private let notifier = Notifier()
@@ -178,7 +181,8 @@ final class AppModel {
     func statusText(for destination: Destination, now: Date = .now) -> String {
         guard let status = displayStatus(for: destination) else { return "Not checked yet" }
         return StatusWords.text(status, destination: destination.name,
-                                lastSeen: settings.lastSeen[destination.id], now: now)
+                                lastSeen: settings.lastSeen[destination.id], now: now,
+                                problemsListed: problemCount(for: destination.id) > 0)
     }
 
     func lastCheckedText(for destination: Destination, now: Date = .now) -> String {
@@ -190,9 +194,13 @@ final class AppModel {
         activeProblemCounts[destination] ?? 0
     }
 
-    /// The first destination with problems to show, for the header's Needs a look.
-    var firstDestinationWithProblems: DestinationID? {
-        activeDestinations.first { problemCount(for: $0.id) > 0 }?.id
+    /// Where the header's Needs a look leads (see `DisplayRules.attentionFix`); nil when it
+    /// leads nowhere, and the destination's row says what to do.
+    var attentionFix: AttentionFix? {
+        guard overallState == .needsAttention, startupError == nil else { return nil }
+        return DisplayRules.attentionFix(activeDestinations.map {
+            (id: $0.id, status: displayStatus(for: $0), problems: problemCount(for: $0.id))
+        })
     }
 
     var overallState: OverallState {
@@ -629,7 +637,7 @@ final class AppModel {
         let loaded = await Task.detached { try? ledger.problems(for: id) }.value
         // Another destination's list may have been asked for meanwhile.
         guard problemsDestination == id else { return }
-        if let loaded { problems = loaded }
+        if let loaded { problems = DisplayRules.listed(loaded, activeScopes: Set(settings.activeScopes(isPro: isPro))) }
         problemsLoading = false
     }
 
@@ -639,12 +647,7 @@ final class AppModel {
         log.write("Problems dismissed: \(problems.count) with \(first.reason)")
         Task {
             await Task.detached { try? ledger.dismissProblems(problems, for: id) }.value
-            await loadProblems()
-            if let engine {
-                await engine.refreshReports()
-                reports = await engine.reports
-            }
-            await refreshActiveProblems()
+            await afterDismissing()
         }
     }
 
@@ -653,13 +656,20 @@ final class AppModel {
         log.write("Problem dismissed: \(problem.name): \(problem.reason)")
         Task {
             await Task.detached { try? ledger.dismissProblem(problem, for: id) }.value
-            await loadProblems()
-            if let engine {
-                await engine.refreshReports()
-                reports = await engine.reports
-            }
-            await refreshActiveProblems()
+            await afterDismissing()
         }
+    }
+
+    /// The list, counts and statuses again: with its problems dismissed, a destination at
+    /// "Copied all but N" may be caught up (see `Engine.recountFinished`).
+    private func afterDismissing() async {
+        await loadProblems()
+        if let engine {
+            await engine.refreshReports()
+            await engine.recountFinished()
+            await refresh(from: engine)
+        }
+        await refreshActiveProblems()
     }
 
     // MARK: Changing the settings

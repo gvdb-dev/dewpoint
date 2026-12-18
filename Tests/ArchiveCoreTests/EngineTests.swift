@@ -2673,3 +2673,115 @@ extension ScanningTests {
         #expect(problems.map(\.reason) == ["Couldn't read it from Photos: Nothing came through for 1 minute."])
     }
 }
+
+/// Audit items 18 and 19: where Needs a look leads, and counts that keep up.
+@Suite struct AttentionTests {
+    /// Each attention text the engine gives for a source or destination it can't use leads
+    /// to the place that fixes it.
+    @Test func sourceAndDestinationTextsLeadToTheirFix() async throws {
+        func fix(_ source: FakeSource, _ error: Error?, resolver: Result<URL, DestinationProblem>? = nil)
+            async throws -> AttentionFix? {
+            let rig = try Rig(items: [], sources: [source])
+            defer { rig.cleanUp() }
+            rig.source.scanError.set(nil)
+            source.scanError.set(error)
+            if let resolver { rig.resolver.result.set(resolver) }
+            await rig.engine.scanAll()
+            await rig.engine.runOnce(full: false)
+            guard case .needsAttention(let text) = await rig.status() else { return nil }
+            return DisplayRules.fix(forAttention: text)
+        }
+        let photos = { FakeSource(kinds: [.photo], scope: "pics") }
+        let folder = { FakeSource(kinds: [.folderFile], folderName: "Scans", scope: "folder:Scans") }
+        let drive = { FakeSource(kinds: [.driveFile], scope: "drive") }
+        #expect(try await fix(photos(), SourceError.accessDenied("x")) == .photosAccess)
+        #expect(try await fix(photos(), SourceError.accessLimited("x")) == .photosAccess)
+        #expect(try await fix(folder(), SourceError.accessDenied("x")) == .sources)
+        #expect(try await fix(drive(), SourceError.accessDenied("x")) == .sources)
+        #expect(try await fix(folder(), SourceError.gone("x")) == .sources)
+        #expect(try await fix(drive(), SourceError.gone("x")) == .sources)
+        #expect(try await fix(folder(), nil, resolver: .failure(.stale)) == .destinations)
+        #expect(try await fix(folder(), nil, resolver: .failure(.accessDenied)) == .destinations)
+        // A scan that failed for another reason has nothing to fix: it is tried again.
+        #expect(try await fix(folder(), CocoaError(.fileReadUnknown)) == nil)
+    }
+
+    /// A copy that couldn't be read back, once its problem is dismissed, counts as good
+    /// (as the next run would say): the status says so at once, rather than "Copied all
+    /// but 1" pointing at an empty list until then.
+    @Test func dismissingTheLastUnreadableCopyIsCaughtUp() async throws {
+        let rig = try Rig(items: [item("a", daysOld: 1), item("b", daysOld: 2)])
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        rig.clock.set(t0.addingTimeInterval(31 * 86_400))
+        let url = rig.root.appendingPathComponent(path(item("b", daysOld: 2)))
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: url.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path) }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .copiedAllBut(failed: 1, lastCopy: t0))
+        // Nothing dismissed: nothing changes.
+        await rig.engine.recountFinished()
+        #expect(await rig.status() == .copiedAllBut(failed: 1, lastCopy: t0))
+        try rig.ledger.dismissProblems(try rig.ledger.problems(for: "D"), for: "D")
+        await rig.engine.recountFinished()
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
+        // Still unreadable at the next run's check: listed again, as any dismissed problem
+        // that happens again is.
+        rig.clock.set(t0.addingTimeInterval(31 * 86_400 + 3600))
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .copiedAllBut(failed: 1, lastCopy: t0))
+        #expect(try rig.ledger.problems(for: "D").count == 1)
+    }
+
+    /// An item that failed is still not copied when its problem is dismissed: still
+    /// Copied all but 1, tried again on the next run.
+    @Test func dismissingAFailedItemLeavesItNotCopied() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        rig.source.beforeExport.set { item in
+            if item.id == "b" { throw SourceError.gone(item.id) }
+        }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .copiedAllBut(failed: 1, lastCopy: t0))
+        try rig.ledger.dismissProblems(try rig.ledger.problems(for: "D"), for: "D")
+        await rig.engine.recountFinished()
+        #expect(await rig.status() == .copiedAllBut(failed: 1, lastCopy: t0))
+    }
+
+    /// The ring and source counts are counted again during a run, at the pace of the
+    /// remaining count (each `progressInterval`), not only when a scan or the run ends.
+    @Test func countsKeepUpDuringARun() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        let engine = rig.engine, id = rig.destination.id, clock = rig.clock
+        let verified = Locked<[String: Int]>([:])
+        rig.source.duringExport.set { item in
+            let report = await engine.reports[id]
+            verified.update { $0[item.id] = report?.scopeCounts.reduce(0) { $0 + $1.verified } ?? -1 }
+            clock.update { $0 = $0.addingTimeInterval(31) }
+        }
+        await engine.scanAll()
+        await engine.runOnce(full: false)
+        #expect(verified.get() == ["a": 0, "b": 1, "c": 2])
+    }
+
+    /// Within `progressInterval` the counts are not redone for every file.
+    @Test func countsAreNotRedoneForEveryFile() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        let engine = rig.engine, id = rig.destination.id
+        let verified = Locked<[String: Int]>([:])
+        rig.source.duringExport.set { item in
+            let report = await engine.reports[id]
+            verified.update { $0[item.id] = report?.scopeCounts.reduce(0) { $0 + $1.verified } ?? -1 }
+        }
+        await engine.scanAll()
+        await engine.runOnce(full: false)
+        #expect(verified.get() == ["a": 0, "b": 0, "c": 0])
+        #expect(await engine.reports[id]?.scopeCounts.first?.verified == 3)
+    }
+}

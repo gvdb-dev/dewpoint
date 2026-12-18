@@ -48,16 +48,15 @@ struct PopoverView: View {
             Text("DewPoint").font(.system(size: 15, weight: .semibold))
             Spacer()
             if model.settings.setupDone {
-                if model.overallState == .needsAttention, let id = model.firstDestinationWithProblems {
-                    Button {
-                        model.showProblems(for: id)
-                        open("problems")
-                    } label: {
+                // Needs a look opens what fixes it; with nothing to open it is only a label
+                // (no chevron), and the destination's row says what to do.
+                if let fix = model.attentionFix {
+                    Button { follow(fix) } label: {
                         StatePill(state: model.overallState, opens: true)
                     }
                     .buttonStyle(.plain)
-                    .help("Show the problems")
-                    .accessibilityLabel("Needs a look. Show the problems")
+                    .help(Self.help(fix))
+                    .accessibilityLabel("Needs a look. \(Self.help(fix))")
                 } else {
                     StatePill(state: model.overallState)
                 }
@@ -102,6 +101,31 @@ struct PopoverView: View {
         openWindow(id: id)
         NSApp.activate()
     }
+
+    private func follow(_ fix: AttentionFix) {
+        switch fix {
+        case .problems(let id):
+            model.showProblems(for: id)
+            open("problems")
+        case .photosAccess:
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Photos")!)
+        case .sources:
+            model.settingsTabWanted = .sources
+            open("settings")
+        case .destinations:
+            model.settingsTabWanted = .destinations
+            open("settings")
+        }
+    }
+
+    private static func help(_ fix: AttentionFix) -> String {
+        switch fix {
+        case .problems: return "Show the problems"
+        case .photosAccess: return "Open Photos access in System Settings"
+        case .sources: return "Open the sources in Settings"
+        case .destinations: return "Open the destinations in Settings"
+        }
+    }
 }
 
 /// One destination: its status in words, how complete each source's copy is, and its
@@ -126,8 +150,10 @@ struct DestinationRow: View {
                     }
                 }
                 Spacer()
-                if model.isActive(destination), let report = model.reports[destination.id] {
-                    ProgressRing(fraction: fraction(report))
+                // Nothing to copy (every source empty) has no percentage, rather than 0%.
+                if model.isActive(destination), let report = model.reports[destination.id],
+                   let fraction = ScopeCount.completion(report.scopeCounts) {
+                    ProgressRing(fraction: fraction)
                 }
             }
             if model.isActive(destination) {
@@ -179,14 +205,8 @@ struct DestinationRow: View {
 
     /// The same live count that turns the header to Needs a look, so the way into the
     /// problems is always there when it says so. (The report's own count is only redone
-    /// when a scan or run ends.)
+    /// when a scan or run ends, and every 30 s of copying.)
     private var problemCount: Int { model.problemCount(for: destination.id) }
-
-    private func fraction(_ report: DestinationReport) -> Double {
-        let total = report.scopeCounts.reduce(0) { $0 + $1.total }
-        let verified = report.scopeCounts.reduce(0) { $0 + $1.verified }
-        return total == 0 ? 0 : Double(verified) / Double(total)
-    }
 
     private var isAttention: Bool {
         if case .needsAttention = model.displayStatus(for: destination) { return true }
@@ -252,9 +272,5 @@ private struct ProgressRing: View {
         .accessibilityLabel("\(percent) copied and verified")
     }
 
-    /// Never 100% until every item is: a near-complete copy shows 99%.
-    private var percent: String {
-        if fraction >= 1 { return "100%" }
-        return "\(min(99, Int((fraction * 100).rounded(.down))))%"
-    }
+    private var percent: String { StatusWords.percent(fraction) }
 }

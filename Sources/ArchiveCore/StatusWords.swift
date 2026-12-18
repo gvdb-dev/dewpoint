@@ -19,12 +19,17 @@ public enum StatusWords {
 
     /// One destination's status. `lastSeen` is when the app last saw the destination, which
     /// it remembers across launches; the later of it and the status's own date is shown.
-    public static func text(_ status: ArchiveStatus, destination: String, lastSeen: Date? = nil, now: Date) -> String {
+    /// `problemsListed` false when the destination has no problems to show (all dismissed):
+    /// "See Problems" would point at an empty list.
+    public static func text(_ status: ArchiveStatus, destination: String, lastSeen: Date? = nil, now: Date,
+                            problemsListed: Bool = true) -> String {
         switch status {
         case .caughtUp:
             return caughtUp
         case let .copiedAllBut(failed, _):
-            return "Copied all but \(ScopeCount.grouped(failed)). See Problems."
+            // Only items still in a source are pending, so a dismissed one is tried again.
+            return "Copied all but \(ScopeCount.grouped(failed))."
+                + (problemsListed ? " See Problems." : " They're tried again on the next run.")
         case .checking:
             return checking
         case let .copying(remaining, eta, soFar):
@@ -91,6 +96,31 @@ public enum StatusWords {
 
     public static func checksumsError(_ reason: String) -> String {
         "Checksum file couldn't be written: \(reason)"
+    }
+
+    // Attention texts with a fix in reach (see `DisplayRules.fix(forAttention:)`).
+
+    public static let photosAccessOff = "Photos access is off. Turn it on in System Settings."
+    public static let photosAccessLimited = "Photos access is limited to some photos. Allow full access in System Settings."
+
+    /// A source folder (or iCloud Drive) that can't be read.
+    public static func cantRead(_ name: String) -> String { "Can't read \(name)." }
+
+    /// A source folder that isn't there.
+    public static func sourceGone(_ scope: String) -> String {
+        "\(scopeName(scope)) can't be found. Was it moved or renamed?"
+    }
+
+    public static func chooseAgain(_ destination: String) -> String { "Choose the folder on \(destination) again" }
+
+    public static func cantBeChecked(_ destination: String) -> String {
+        "\(destination) can't be checked after copying, so DewPoint won't copy to it. Try a different share."
+    }
+
+    /// "37%": never 100% until every item is, so a near-complete copy shows 99%.
+    public static func percent(_ fraction: Double) -> String {
+        if fraction >= 1 { return "100%" }
+        return "\(min(99, max(0, Int((fraction * 100).rounded(.down)))))%"
     }
 
     /// "Last checked 5 min ago", from the end of the last run that reached the destination.

@@ -50,10 +50,19 @@ struct SettingsView: View {
         }
         .frame(width: SettingsPage.width)
         .onAppear {
+            takeWantedTab()
             model.refreshPhotosAccess()
             // An Ask to Buy may have been declined, which sends nothing back.
             model.pro.allowBuyingAgain()
         }
+        // Already open: Needs a look brings it forward at the tab that fixes the cause.
+        .onChange(of: model.settingsTabWanted) { takeWantedTab() }
+    }
+
+    private func takeWantedTab() {
+        guard let wanted = model.settingsTabWanted else { return }
+        tab = wanted
+        model.settingsTabWanted = nil
     }
 }
 

@@ -334,3 +334,73 @@ private extension ArchiveStatus {
         #expect(!DisplayRules.lateAnswerCountsAsThere(endedPresentAt: now.addingTimeInterval(5), now: now))
     }
 }
+
+/// Where the header's Needs a look leads (audit item 18), and what the Problems window
+/// and the ring show (item 19).
+@Suite struct AttentionFixTests {
+    let caughtUp = ArchiveStatus.caughtUp(lastCopy: nil)
+
+    @Test func textsWithAFix() {
+        #expect(DisplayRules.fix(forAttention: StatusWords.photosAccessOff) == .photosAccess)
+        #expect(DisplayRules.fix(forAttention: StatusWords.photosAccessLimited) == .photosAccess)
+        #expect(DisplayRules.fix(forAttention: StatusWords.cantRead("Scans")) == .sources)
+        #expect(DisplayRules.fix(forAttention: StatusWords.cantRead("iCloud Drive")) == .sources)
+        #expect(DisplayRules.fix(forAttention: StatusWords.sourceGone("folder:Scans")) == .sources)
+        #expect(DisplayRules.fix(forAttention: StatusWords.chooseAgain("Synology")) == .destinations)
+        #expect(DisplayRules.fix(forAttention: StatusWords.cantBeChecked("Synology")) == .destinations)
+        // The same words as the presence check uses.
+        if case .needsAttention(let text) = DisplayRules.status(engine: nil, presence: .problem(.stale), phase: .idle,
+                                                                destinationName: "Synology", lastSeen: nil) {
+            #expect(DisplayRules.fix(forAttention: text) == .destinations)
+        } else {
+            Issue.record("not attention")
+        }
+    }
+
+    @Test func textsWithNoFix() {
+        #expect(DisplayRules.fix(forAttention: StatusWords.checksumsError("disk full")) == nil)
+        #expect(DisplayRules.fix(forAttention: "Copying to Synology keeps timing out. It answers, but doesn't take files.") == nil)
+        #expect(DisplayRules.fix(forAttention: "Copies to Synology don't match after writing. The NAS may have a disk problem.") == nil)
+        #expect(DisplayRules.fix(forAttention: "Couldn't check Scans for new files: no") == nil)
+        #expect(DisplayRules.fix(forAttention: "Photos isn't handing over files just now: x Trying again at the next run.") == nil)
+        // An item's own reason is not a source's.
+        #expect(DisplayRules.fix(forAttention: "Couldn't read it from Photos: x") == nil)
+    }
+
+    @Test func theHeaderLeadsToTheFixFirstThenTheProblems() {
+        let access = ArchiveStatus.needsAttention(StatusWords.photosAccessOff)
+        let again = ArchiveStatus.needsAttention(StatusWords.chooseAgain("Disk"))
+        let timeouts = ArchiveStatus.needsAttention("Copying to Disk keeps timing out. It answers, but doesn't take files.")
+        #expect(DisplayRules.attentionFix([("A", caughtUp, 0), ("B", caughtUp, 2)]) == .problems("B"))
+        #expect(DisplayRules.attentionFix([("A", caughtUp, 2), ("B", access, 0)]) == .photosAccess)
+        #expect(DisplayRules.attentionFix([("A", again, 0), ("B", access, 0)]) == .destinations)
+        #expect(DisplayRules.attentionFix([("A", timeouts, 3)]) == .problems("A"))
+        // Nothing to click: the row says what to do.
+        #expect(DisplayRules.attentionFix([("A", timeouts, 0)]) == nil)
+        #expect(DisplayRules.attentionFix([("A", .copiedAllBut(failed: 2, lastCopy: nil), 0)]) == nil)
+        #expect(DisplayRules.attentionFix([("A", nil, 0)]) == nil)
+        #expect(DisplayRules.attentionFix([]) == nil)
+    }
+
+    /// Problems from sources that are off are not listed, as they are not counted: their
+    /// items are marked removed, like every other count of a source that is off.
+    @Test func problemsListedOnlyFromSourcesCopied() {
+        func problem(_ id: String, _ scope: String) -> ItemProblem {
+            ItemProblem(name: id, scope: scope, reason: "x", when: .distantPast, itemID: id, kind: .photo)
+        }
+        let all = [problem("1", "photos"), problem("2", "drive"), problem("3", "folder:Scans"), problem("4", "photos")]
+        #expect(DisplayRules.listed(all, activeScopes: ["photos", "folder:Scans"]).map(\.itemID) == ["1", "3", "4"])
+        #expect(DisplayRules.listed(all, activeScopes: []).isEmpty)
+    }
+
+    @Test func nothingToCopyHasNoPercentage() {
+        #expect(ScopeCount.completion([]) == nil)
+        #expect(ScopeCount.completion([ScopeCount(scope: "photos", total: 0, verified: 0)]) == nil)
+        #expect(ScopeCount.completion([ScopeCount(scope: "photos", total: 4, verified: 1),
+                                       ScopeCount(scope: "drive", total: 0, verified: 0)]) == 0.25)
+        #expect(StatusWords.percent(1) == "100%")
+        #expect(StatusWords.percent(0.999) == "99%")
+        #expect(StatusWords.percent(0) == "0%")
+        #expect(StatusWords.percent(0.5) == "50%")
+    }
+}

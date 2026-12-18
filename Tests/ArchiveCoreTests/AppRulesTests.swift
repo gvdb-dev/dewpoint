@@ -257,6 +257,28 @@ import Testing
         #expect(settings.diskFloorGB == 20)
     }
 
+    /// The file says which version of its format it is. 1.0 reads it as before (it ignores
+    /// keys it doesn't know) and saves without it; a file with none is 1.0's, version 1.
+    @Test func settingsSayTheirVersion() throws {
+        func savedVersion(_ settings: AppSettings) throws -> Int? {
+            let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(settings)) as? [String: Any]
+            return object?["version"] as? Int
+        }
+        var settings = AppSettings()
+        settings.setupDone = true
+        #expect(AppSettings.currentVersion == 1)
+        #expect(try savedVersion(settings) == 1)
+        let back = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+        #expect(back.setupDone && back.version == 1)
+
+        // A later version's file, with keys this one doesn't know, keeps its setup, and is
+        // saved again as this version's, which it then is.
+        let later = #"{"version": 2, "setupDone": true, "reminderDays": 3, "somethingNew": {"a": 1}}"#
+        let read = try JSONDecoder().decode(AppSettings.self, from: Data(later.utf8))
+        #expect(read.setupDone && read.reminderDays == 3)
+        #expect(try savedVersion(read) == 1)
+    }
+
     @Test func scopesThatAreOff() {
         var settings = AppSettings()
         settings.drive = SourceFolder(id: "drive", name: "iCloud Drive", bookmark: Data(), isOn: true)

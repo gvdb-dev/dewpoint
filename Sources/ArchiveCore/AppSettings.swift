@@ -20,6 +20,11 @@ public struct SourceFolder: Codable, Equatable, Identifiable, Sendable {
 
 /// Everything the user set, and what the app remembers between launches.
 public struct AppSettings: Codable, Sendable {
+    /// The version of this file's format, saved in it so a later version can tell which it
+    /// reads. A file without one is 1.0's: the same format, as 1.0 saves without it.
+    public static let currentVersion = 1
+    /// Always this version's: what is saved is in this version's format, whatever was read.
+    public private(set) var version = AppSettings.currentVersion
     public var setupDone = false
     public var photosOn = true
     public var sharedAlbumsOn = true
@@ -96,7 +101,7 @@ public struct AppSettings: Codable, Sendable {
     // MARK: Codable
 
     private enum CodingKeys: String, CodingKey {
-        case setupDone, photosOn, sharedAlbumsOn, drive, driveOn, folders, usedFolderNames, destinations,
+        case version, setupDone, photosOn, sharedAlbumsOn, drive, driveOn, folders, usedFolderNames, destinations,
              destinationsAdded, pickedPaths, lastSeen, lastChecked, lastReminded, schedule, reminderDays, diskFloorGB, lastRun,
              fullCheckDue
     }

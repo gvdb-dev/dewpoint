@@ -135,8 +135,10 @@ public struct SafeWriter: Sendable {
                 try await watched(produce, into: opened, expectedSize: expectedSize)
             } catch let given as GivenUp {
                 // The source may still be writing, or stuck in a write: the file is closed
-                // once it lets go, not here, so nothing waits on it.
+                // once it lets go, not here, so nothing waits on it. A write that hung means
+                // the destination isn't answering, so nothing more is asked of it here either.
                 sink = nil
+                if Self.isNetworkLoss(given.error) { leftBehind = true }
                 throw given.error
             } catch {
                 // A write to the destination that failed is the destination's error, whatever

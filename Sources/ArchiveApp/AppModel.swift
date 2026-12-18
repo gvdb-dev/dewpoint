@@ -563,7 +563,9 @@ final class AppModel {
         rebuildPending = false
         rebuildQueued = false
         stopWanted = false
-        guard settings.setupDone, let ledger else { return }
+        // Settings that couldn't be read aren't the real ones: nothing is built from them, so
+        // the ledger isn't changed (say, sources marked off) by a setup that can't be saved.
+        guard settings.setupDone, canSaveSettings, let ledger else { return }
         let inactive = settings.inactiveScopes(isPro: isPro)
         let failures = await Task.detached { () -> [String] in
             var failures: [String] = []

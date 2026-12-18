@@ -5,7 +5,6 @@ import SwiftUI
 /// with why and when. Each stays until it is copied or dismissed.
 struct ProblemsView: View {
     let model: AppModel
-    @State private var listHeight: CGFloat = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -18,7 +17,7 @@ struct ProblemsView: View {
                     }
                     VStack(alignment: .leading, spacing: 3) {
                         Text("Problems at \(name)").font(.system(size: 15, weight: .semibold))
-                        Text("Items still in their source are tried again on the next run. Dismiss one once you've seen it; it comes back if it fails again.")
+                        Text("Grouped by what went wrong. Each group says what DewPoint does next and whether it's safe to dismiss.")
                             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -46,20 +45,15 @@ struct ProblemsView: View {
             } else {
                 ScrollView {
                     // Lazy: thousands of problems (a source failing every item) must not all be
-                    // drawn at once; only the rows on screen are made.
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(model.problems.enumerated()), id: \.element.listID) { index, problem in
-                            VStack(alignment: .leading, spacing: 0) {
-                                if index > 0 { RowDivider(tile: 30) }
-                                ProblemRow(problem: problem) { model.dismiss(problem) }
-                            }
+                    // drawn at once; only what is on screen is made.
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        ForEach(ProblemGroup.groups(model.problems)) { group in
+                            ProblemGroupCard(group: group, dismissAll: { model.dismissAll(group.items) },
+                                             dismiss: { model.dismiss($0) })
                         }
                     }
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { listHeight = $0 }
                 }
-                // A long list is as tall as allowed, without waiting for every row to be measured.
-                .frame(height: model.problems.count > 12 ? 440 : min(max(listHeight, 60), 440))
-                .card(padding: nil)
+                .frame(height: 460)
             }
         }
         .padding(20)
@@ -72,30 +66,87 @@ struct ProblemsView: View {
     }
 }
 
-/// One problem: its source's tile, the file, why, and when, with Dismiss on the right.
-private struct ProblemRow: View {
-    let problem: ItemProblem
-    let dismiss: () -> Void
+/// Problems with the same reason, and whether their items are still in the source.
+struct ProblemGroup: Identifiable {
+    let reason: String
+    let inSource: Bool
+    let items: [ItemProblem]
+    var id: String { "\(inSource)#\(reason)" }
+
+    /// Largest group first.
+    static func groups(_ problems: [ItemProblem]) -> [ProblemGroup] {
+        Dictionary(grouping: problems) { "\($0.inSource)#\($0.reason)" }.values
+            .map { ProblemGroup(reason: $0[0].reason, inSource: $0[0].inSource, items: $0) }
+            .sorted { $0.items.count != $1.items.count ? $0.items.count > $1.items.count : $0.reason < $1.reason }
+    }
+
+    /// What DewPoint does about them, and what dismissing means.
+    var whatNext: String {
+        if reason.hasPrefix("Couldn't be read to check it") {
+            return "These are on the NAS, but couldn't be read back to check them. DewPoint checks them again on the next run. Dismissing counts them as fine."
+        }
+        if inSource {
+            return "Still in your library, so DewPoint tries them again on every run; nothing is lost. Dismissing only hides them here, and any that fail again come back."
+        }
+        return "No longer in your library and not on the NAS, so DewPoint won't try again. Dismiss them once you're sure you don't need them."
+    }
+
+    var safeToDismiss: Bool { inSource }
+
+    /// "7,692 photos" style count, by the source of the first item.
+    var countText: String {
+        let scopes = Set(items.map(\.scope))
+        let noun = scopes == ["photos"] || scopes == ["shared"] ? "photo" : "file"
+        return "\(ScopeCount.grouped(items.count)) \(noun)\(items.count == 1 ? "" : "s")"
+    }
+}
+
+/// One group: how many, why, what happens next, Dismiss All, and its files on request.
+private struct ProblemGroupCard: View {
+    let group: ProblemGroup
+    let dismissAll: () -> Void
+    let dismiss: (ItemProblem) -> Void
+    @State private var showFiles = false
 
     var body: some View {
-        HStack(alignment: .top, spacing: 11) {
-            IconTile.source(problem.scope, size: 30)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(problem.name).font(.system(size: 13, weight: .semibold))
-                Text(problem.reason).font(.system(size: 12.5))
-                    .fixedSize(horizontal: false, vertical: true)
-                Text("\(StatusWords.scopeName(problem.scope)), \(problem.when.formatted(date: .abbreviated, time: .shortened))")
-                    .font(.caption).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 11) {
+                IconTile(group.safeToDismiss ? "arrow.clockwise" : "exclamationmark.triangle.fill",
+                         color: group.safeToDismiss ? Palette.destination : Palette.warning, size: 30)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(group.countText).font(.system(size: 13, weight: .semibold))
+                    Text(group.reason).font(.system(size: 12.5))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(group.whatNext).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 12)
+                Button(group.items.count == 1 ? "Dismiss" : "Dismiss All", action: dismissAll)
+                    .font(.system(size: 12))
             }
-            Spacer(minLength: 12)
-            Button("Dismiss", action: dismiss)
+            Button(showFiles ? "Hide the \(group.countText)" : "Show the \(group.countText)") { showFiles.toggle() }
                 .buttonStyle(.borderless)
-                .foregroundStyle(.secondary)
                 .font(.system(size: 12))
-                .padding(.top, 1)
+                .padding(.leading, 41)
+            if showFiles {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(group.items, id: \.listID) { problem in
+                        HStack(spacing: 8) {
+                            Text(problem.name).font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
+                            Spacer(minLength: 8)
+                            Text(problem.when.formatted(date: .abbreviated, time: .shortened))
+                                .font(.caption).foregroundStyle(.secondary)
+                            Button("Dismiss") { dismiss(problem) }
+                                .buttonStyle(.borderless).foregroundStyle(.secondary).font(.system(size: 11.5))
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+                .padding(.leading, 41)
+            }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 11)
+        .padding(12)
+        .card(padding: nil)
     }
 }
 

@@ -379,14 +379,15 @@ public final class Ledger: @unchecked Sendable {
     public func problems(for destination: DestinationID) throws -> [ItemProblem] {
         try queue.sync {
             try query("""
-                SELECT i.name, i.scope, c.last_error, c.last_attempt, c.item_id, c.kind
+                SELECT i.name, i.scope, c.last_error, c.last_attempt, c.item_id, c.kind, i.removed_at IS NULL
                 FROM copies c JOIN items i ON c.item_id = i.id AND c.kind = i.kind
                 WHERE c.destination = ? AND c.last_error IS NOT NULL
                 ORDER BY c.last_attempt DESC, i.name, i.id
                 """, [.text(destination)]) { row in
                 ItemProblem(name: row.text(0), scope: row.text(1), reason: row.text(2),
                             when: Date(timeIntervalSince1970: row.real(3)),
-                            itemID: row.text(4), kind: ItemKind(rawValue: row.text(5)) ?? .photo)
+                            itemID: row.text(4), kind: ItemKind(rawValue: row.text(5)) ?? .photo,
+                            inSource: row.int(6) != 0)
             }
         }
     }
@@ -422,6 +423,25 @@ public final class Ledger: @unchecked Sendable {
     }
 
     /// When the most recent copy to this destination was made, or nil if none was.
+    /// Dismisses many problems at once, in one transaction.
+    public func dismissProblems(_ problems: [ItemProblem], for destination: DestinationID) throws {
+        try queue.sync {
+            try exec("BEGIN IMMEDIATE")
+            do {
+                for problem in problems {
+                    try run("""
+                        UPDATE copies SET last_error = NULL
+                        WHERE item_id = ? AND kind = ? AND destination = ?
+                        """, [.text(problem.itemID), .text(problem.kind.rawValue), .text(destination)])
+                }
+                try exec("COMMIT")
+            } catch {
+                try? exec("ROLLBACK")
+                throw error
+            }
+        }
+    }
+
     public func lastCopy(for destination: DestinationID) throws -> Date? {
         try queue.sync {
             try query("SELECT MAX(copied_at) FROM copies WHERE destination = ? AND sha256 != ''", [.text(destination)]) {

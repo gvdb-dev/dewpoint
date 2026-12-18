@@ -247,7 +247,8 @@ import Testing
                         itemID: "b", kind: .photo),
             ItemProblem(name: "a.jpg", scope: "photos", reason: "Gone from the source before it could be copied.",
                         when: t0, itemID: "a", kind: .photo),
-            ItemProblem(name: "gone.jpg", scope: "photos", reason: "nope", when: t0, itemID: "gone", kind: .photo),
+            ItemProblem(name: "gone.jpg", scope: "photos", reason: "nope", when: t0, itemID: "gone", kind: .photo,
+                        inSource: false),
         ])
         #expect(try ledger.problemCount(for: "A") == 3)
 
@@ -260,6 +261,12 @@ import Testing
         try ledger.markCopied(a, to: "A", result: result("Photos/a.jpg"), at: t0.addingTimeInterval(120))
         #expect(try ledger.problems(for: "A").map(\.name) == ["b.jpg"])
         #expect(try ledger.problemCount(for: "A") == 1)
+
+        // Many at once.
+        try ledger.recordProblem(a, for: "A", reason: "again", at: t0.addingTimeInterval(180))
+        try ledger.dismissProblems(try ledger.problems(for: "A"), for: "A")
+        #expect(try ledger.problems(for: "A").isEmpty)
+        #expect(try ledger.pending(for: "A", limit: 10).map(\.id) == ["b"])
         #expect(try ledger.lastCopy(for: "A") == t0.addingTimeInterval(120))
 
         // A failed copy of a newer version keeps the older copy as it was.

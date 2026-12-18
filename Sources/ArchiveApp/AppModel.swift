@@ -609,6 +609,21 @@ final class AppModel {
         problemsLoading = false
     }
 
+    /// Dismisses every problem in `problems` (one group in the window) at once.
+    func dismissAll(_ problems: [ItemProblem]) {
+        guard let ledger, let id = problemsDestination, let first = problems.first else { return }
+        log.write("Problems dismissed: \(problems.count) with \(first.reason)")
+        Task {
+            await Task.detached { try? ledger.dismissProblems(problems, for: id) }.value
+            await loadProblems()
+            if let engine {
+                await engine.refreshReports()
+                reports = await engine.reports
+            }
+            await refreshActiveProblems()
+        }
+    }
+
     func dismiss(_ problem: ItemProblem) {
         guard let ledger, let id = problemsDestination else { return }
         log.write("Problem dismissed: \(problem.name): \(problem.reason)")

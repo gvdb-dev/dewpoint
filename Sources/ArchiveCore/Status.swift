@@ -95,8 +95,12 @@ public struct ItemProblem: Equatable, Sendable {
     /// Which item, for `Ledger.dismissProblem`.
     public var itemID: String
     public var kind: ItemKind
+    /// Still in its source (so tried again on the next run), or gone from it.
+    public var inSource: Bool
 
-    public init(name: String, scope: String, reason: String, when: Date, itemID: String, kind: ItemKind) {
+    public init(name: String, scope: String, reason: String, when: Date, itemID: String, kind: ItemKind,
+                inSource: Bool = true) {
+        self.inSource = inSource
         self.name = name
         self.scope = scope
         self.reason = reason

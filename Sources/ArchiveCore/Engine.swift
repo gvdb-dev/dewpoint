@@ -90,6 +90,7 @@ public actor Engine {
     private var progress: [DestinationID: (at: Date, pending: Int, pendingBytes: Int64)] = [:]
     /// For tests: handed to every writer, see `SafeWriter.beforeReadBack`.
     private var beforeReadBack: (@Sendable (URL) throws -> Void)?
+    private var stallLimits = StallLimits.standard
     /// For tests: replaces every writer's `SafeWriter.turnOffCaching`.
     private var turnOffCaching: (@Sendable (Int32) -> Int32)?
     /// For tests: runs before each file the audit checks.
@@ -165,6 +166,11 @@ public actor Engine {
         beforeReadBack = hook
     }
 
+    /// For tests: when each writer gives up on a source or destination that stopped answering.
+    func setStallLimits(_ limits: StallLimits) {
+        stallLimits = limits
+    }
+
     /// For tests: how each writer turns caching off before a read-back.
     func setTurnOffCaching(_ body: (@Sendable (Int32) -> Int32)?) {
         turnOffCaching = body
@@ -198,6 +204,7 @@ public actor Engine {
     private func makeWriter(root: URL) -> SafeWriter {
         var writer = SafeWriter(root: root, now: now)
         writer.beforeReadBack = beforeReadBack
+        writer.stallLimits = stallLimits
         if let turnOffCaching { writer.turnOffCaching = turnOffCaching }
         return writer
     }
@@ -401,6 +408,17 @@ public actor Engine {
         }
     }
 
+    /// Library photos and videos copied in this run that Photos gave no size for. Shared
+    /// Album items never have one; a library item should, so many of these would mean Photos
+    /// stopped answering the (private) size key, and copies are checked by read-back alone.
+    private var unsizedCopies = 0
+
+    private func logUnsizedCopies() {
+        guard unsizedCopies > 0 else { return }
+        let items = unsizedCopies == 1 ? "1 library item" : "\(ScopeCount.grouped(unsizedCopies)) library items"
+        log?("Photos gave no file size for \(items) copied this run, so each was checked only by reading it back")
+    }
+
     /// Stops run `number`, whose task was cancelled, if it is still going.
     private func stopCancelledRun(_ number: Int) {
         guard number == runNumber, scanning else { return }
@@ -445,7 +463,11 @@ public actor Engine {
         stopRequested = false
         fullChecksDone = []
         readPauses = [:]
-        defer { running = false }
+        unsizedCopies = 0
+        defer {
+            running = false
+            logUnsizedCopies()
+        }
 
         var full = full || fullRequested
         fullRequested = false
@@ -1021,6 +1043,7 @@ public actor Engine {
             do {
                 try ledger.markCopied(item, to: destination, result: result, at: finished)
                 outcome = .copied
+                if item.kind == .photo, item.size <= 0 { unsizedCopies += 1 }
                 log?("Copied to \(name(of: destination)): \(result.relativePath), \(result.size) bytes, "
                      + "SHA-256 \(result.sha256) matched on reading back"
                      + (result.versionedPrevious.map { ", the earlier copy moved to \($0)" } ?? ""))
@@ -1153,8 +1176,15 @@ public actor Engine {
                 }
                 for path in missing {
                     let removed = (try? ledger.isRemovedAtSource(relativePath: path, for: destination.id)) ?? false
-                    try? ledger.markAudited(relativePath: path, for: destination.id, ok: false,
-                                            reason: Auditor.missingReason(removedAtSource: removed), at: now())
+                    do {
+                        try ledger.markAudited(relativePath: path, for: destination.id, ok: false,
+                                               reason: Auditor.missingReason(removedAtSource: removed), at: now())
+                    } catch {
+                        // Not queued, so the check is not done: it stays due and runs again.
+                        log?("Missing at \(destination.name), and couldn't record it, so the full check "
+                             + "will run again: \(path): \(Self.shortReason(error))")
+                        return .cutShort
+                    }
                     log?(removed ? "Missing at \(destination.name), no longer in the source, so not copied again: \(path)"
                                  : "Missing at \(destination.name), copying it again: \(path)")
                 }

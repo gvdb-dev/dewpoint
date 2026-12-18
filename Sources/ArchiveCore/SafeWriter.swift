@@ -29,6 +29,38 @@ public struct SourceReadError: Error, LocalizedError {
     public var errorDescription: String? { underlying.localizedDescription }
 }
 
+/// How long a copy waits on a source or a destination that has stopped answering before it
+/// gives that file up (the run goes on with the rest, and the file is tried again later).
+public struct StallLimits: Sendable {
+    /// Longest the source may hand over nothing.
+    public var quiet: Duration
+    /// Added to `quiet` before the first byte, per MB the file is expected to be: Photos and
+    /// iCloud Drive download a file in full before handing any of it over.
+    public var perMBBeforeFirstByte: Duration
+    /// Longest one write to the destination may take.
+    public var write: Duration
+
+    public init(quiet: Duration, perMBBeforeFirstByte: Duration, write: Duration) {
+        self.quiet = quiet
+        self.perMBBeforeFirstByte = perMBBeforeFirstByte
+        self.write = write
+    }
+
+    /// 30 minutes, plus a second a MB (a download of 8 Mbit/s) before the first byte; 10
+    /// minutes for one write.
+    public static let standard = StallLimits(quiet: .seconds(30 * 60), perMBBeforeFirstByte: .seconds(1),
+                                             write: .seconds(10 * 60))
+}
+
+/// The source handed over nothing for longer than its `StallLimits` allow.
+public struct SourceStalled: Error, LocalizedError {
+    public let waited: Duration
+    public var errorDescription: String? {
+        let minutes = max(1, Int((Double(waited.components.seconds) / 60).rounded(.up)))
+        return "Nothing came through for \(minutes) minute\(minutes == 1 ? "" : "s")."
+    }
+}
+
 /// The only way files reach the destination. Content is written to a hidden temp file
 /// next to the target, hashed as it is written, then read back from the destination with
 /// caching off and hashed again. Only when both hashes match is the temp file renamed into
@@ -47,6 +79,10 @@ public struct SafeWriter: Sendable {
     /// Turns caching off on a descriptor about to be read back; -1 on failure, as `fcntl`.
     /// Replaceable so tests can make it fail.
     var turnOffCaching: @Sendable (Int32) -> Int32 = { fcntl($0, F_NOCACHE, 1) }
+    /// When a copy gives up on a source or a destination that stopped answering.
+    public var stallLimits = StallLimits.standard
+    /// For tests: runs inside each write to the destination, as a write that hangs would.
+    var duringEachWrite: (@Sendable () -> Void)?
 
     public init(root: URL, now: @escaping @Sendable () -> Date = Date.init) {
         self.root = root
@@ -59,12 +95,12 @@ public struct SafeWriter: Sendable {
     /// reasons (not the sink's) comes back as `SourceReadError`, unless it is already a
     /// `SourceError` or a cancellation.
     public func write(relativePath: String, expectedSize: Int64?,
-                      produce: (ByteSink) async throws -> Void) async throws -> WriteResult {
+                      produce: @escaping @Sendable (ByteSink) async throws -> Void) async throws -> WriteResult {
         try await write(relativePath: relativePath, expectedSize: expectedSize, keepPrevious: true, produce: produce)
     }
 
     private func write(relativePath: String, expectedSize: Int64?, keepPrevious: Bool,
-                       produce: (ByteSink) async throws -> Void) async throws -> WriteResult {
+                       produce: @escaping @Sendable (ByteSink) async throws -> Void) async throws -> WriteResult {
         guard rootExists() else { throw WriteError.destinationGone }
         let fm = FileManager.default
         let target = root.appendingPathComponent(relativePath)
@@ -79,10 +115,15 @@ public struct SafeWriter: Sendable {
         let temp = directory.appendingPathComponent(Self.tempName(for: target.lastPathComponent))
         var sink: HashingFileSink?
         do {
-            let opened = try HashingFileSink(creating: temp)
+            let opened = try HashingFileSink(creating: temp, duringEachWrite: duringEachWrite)
             sink = opened
             do {
-                try await produce(opened)
+                try await watched(produce, into: opened, expectedSize: expectedSize)
+            } catch let given as GivenUp {
+                // The source may still be writing, or stuck in a write: the file is closed
+                // once it lets go, not here, so nothing waits on it.
+                sink = nil
+                throw given.error
             } catch {
                 // A write to the destination that failed is the destination's error, whatever
                 // the source made of it.
@@ -111,6 +152,105 @@ public struct SafeWriter: Sendable {
             sink?.abandon()
             try? fm.removeItem(at: temp)
             throw failure(error)
+        }
+    }
+
+    /// A copy given up on while its source may still be running: `error` is what to report.
+    private struct GivenUp: Error { let error: Error }
+
+    /// Runs `produce` until it ends, or until it stalls past `stallLimits` or this task is
+    /// cancelled. Then it is cancelled and left behind (throwing `GivenUp`), since a PhotoKit
+    /// request or a file read from iCloud may not stop when asked, and a write to a NAS that
+    /// stopped answering does not return. The sink is closed once `produce` does end.
+    private func watched(_ produce: @escaping @Sendable (ByteSink) async throws -> Void,
+                         into sink: HashingFileSink, expectedSize: Int64?) async throws {
+        let limits = stallLimits
+        let started = ContinuousClock.now
+        let task = Task { try await produce(sink) }
+        let outcome = Outcome()
+        let check = min(min(limits.quiet, limits.write) / 10, .seconds(30))
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                outcome.attach(continuation)
+                Task {
+                    do {
+                        try await task.value
+                        outcome.end(nil)
+                    } catch {
+                        outcome.end(error)
+                    }
+                }
+                Task {
+                    while !outcome.isEnded {
+                        try? await Task.sleep(for: check)
+                        if let stall = Self.stall(sink.progress, started: started, expectedSize: expectedSize,
+                                                  limits: limits) {
+                            outcome.end(GivenUp(error: stall))
+                        }
+                    }
+                }
+            }
+        } onCancel: {
+            outcome.end(GivenUp(error: CancellationError()))
+        }
+        if outcome.gaveUp {
+            task.cancel()
+            Task {
+                _ = try? await task.value
+                sink.abandon()
+            }
+        }
+    }
+
+    /// Why a copy with this progress should be given up on now, if it should.
+    static func stall(_ progress: HashingFileSink.Progress, started: ContinuousClock.Instant,
+                      expectedSize: Int64?, limits: StallLimits,
+                      now: ContinuousClock.Instant = .now) -> Error? {
+        if let writing = progress.writeStarted {
+            return now - writing > limits.write ? POSIXError(.ETIMEDOUT) : nil
+        }
+        var allowed = limits.quiet
+        if progress.bytes == 0, let expectedSize, expectedSize > 0 {
+            allowed += limits.perMBBeforeFirstByte * (Double(expectedSize) / 1_000_000)
+        }
+        let quietSince = progress.lastWrite ?? started
+        return now - quietSince > allowed ? SourceReadError(SourceStalled(waited: allowed)) : nil
+    }
+
+    /// The end of a watched copy: the first of the source ending, a stall and a cancellation.
+    private final class Outcome: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Void, Error>?
+        private var result: Result<Void, Error>?
+        private var resumed = false
+
+        var isEnded: Bool { lock.withLock { result != nil } }
+        var gaveUp: Bool {
+            lock.withLock {
+                if case .failure(let error) = result { return error is GivenUp }
+                return false
+            }
+        }
+
+        func attach(_ continuation: CheckedContinuation<Void, Error>) {
+            lock.withLock { self.continuation = continuation }
+            resumeIfReady()
+        }
+
+        func end(_ error: Error?) {
+            lock.withLock {
+                if result == nil { result = error.map { .failure($0) } ?? .success(()) }
+            }
+            resumeIfReady()
+        }
+
+        private func resumeIfReady() {
+            let ready: (CheckedContinuation<Void, Error>, Result<Void, Error>)? = lock.withLock {
+                guard !resumed, let continuation, let result else { return nil }
+                resumed = true
+                return (continuation, result)
+            }
+            if let (continuation, result) = ready { continuation.resume(with: result) }
         }
     }
 
@@ -343,7 +483,22 @@ final class HashingFileSink: ByteSink, @unchecked Sendable {
     /// The first error writing to the file, if there was one.
     var writeError: Error? { lock.withLock { failed } }
 
-    init(creating url: URL) throws {
+    /// How far a copy has got, for `SafeWriter.stall`. Kept apart from `lock`, which a write
+    /// holds for as long as it takes.
+    struct Progress {
+        var bytes: Int64 = 0
+        var lastWrite: ContinuousClock.Instant?
+        /// When the write under way began, if one is.
+        var writeStarted: ContinuousClock.Instant?
+    }
+
+    private let progressLock = NSLock()
+    private var current = Progress()
+    var progress: Progress { progressLock.withLock { current } }
+    private let duringEachWrite: (@Sendable () -> Void)?
+
+    init(creating url: URL, duringEachWrite: (@Sendable () -> Void)? = nil) throws {
+        self.duringEachWrite = duringEachWrite
         fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o644)
         guard fd >= 0 else { throw POSIXError.current() }
         // Keep written pages out of the cache, so the read-back has less to find there.
@@ -354,6 +509,14 @@ final class HashingFileSink: ByteSink, @unchecked Sendable {
         try lock.withLock {
             if let failed { throw failed }
             guard fd >= 0 else { throw WriteError.io("Write after the file was closed") }
+            progressLock.withLock { current.writeStarted = .now }
+            defer {
+                progressLock.withLock {
+                    current.writeStarted = nil
+                    current.lastWrite = .now
+                }
+            }
+            duringEachWrite?()
             do {
                 try data.withUnsafeBytes { bytes in
                     var offset = 0
@@ -374,6 +537,7 @@ final class HashingFileSink: ByteSink, @unchecked Sendable {
             }
             hasher.update(data: data)
             size += Int64(data.count)
+            progressLock.withLock { current.bytes = size }
         }
     }
 

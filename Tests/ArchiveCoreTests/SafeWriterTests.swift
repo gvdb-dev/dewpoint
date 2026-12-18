@@ -417,3 +417,103 @@ private struct Boom: Error {}
         #expect(!fm.fileExists(atPath: root.appendingPathComponent(name).path))
     }
 }
+
+/// F7: no copy waits for ever on a source or a destination that stopped answering.
+@Suite struct SafeWriterStallTests {
+    private static let quick = StallLimits(quiet: .milliseconds(200), perMBBeforeFirstByte: .milliseconds(300),
+                                           write: .milliseconds(200))
+
+    /// Waits, whatever cancellation says, until `release` is set.
+    private static func hang(until release: Locked<Bool>) async {
+        while !release.get() { try? await Task.sleep(for: .milliseconds(10)) }
+    }
+
+    @Test func aSourceThatHandsOverNothingIsGivenUpOn() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let release = Locked(false)
+        defer { release.set(true) }
+        var writer = SafeWriter(root: root)
+        writer.stallLimits = Self.quick
+        let started = ContinuousClock.now
+        await #expect(throws: SourceReadError.self) {
+            _ = try await writer.write(relativePath: "a.jpg", expectedSize: nil) { _ in await Self.hang(until: release) }
+        }
+        #expect(ContinuousClock.now - started < .seconds(2))
+        #expect(partials(in: root).isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("a.jpg").path))
+    }
+
+    @Test func aSourceThatGoesQuietPartWayIsGivenUpOn() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let release = Locked(false)
+        defer { release.set(true) }
+        var writer = SafeWriter(root: root)
+        writer.stallLimits = Self.quick
+        await #expect(throws: SourceReadError.self) {
+            _ = try await writer.write(relativePath: "a.jpg", expectedSize: 6) { sink in
+                try sink.write(Data("abc".utf8))
+                await Self.hang(until: release)
+            }
+        }
+    }
+
+    @Test func aSlowButSteadySourceIsNotGivenUpOn() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var writer = SafeWriter(root: root)
+        writer.stallLimits = Self.quick
+        let result = try await writer.write(relativePath: "a.jpg", expectedSize: 8) { sink in
+            for _ in 0..<8 {
+                try await Task.sleep(for: .milliseconds(100))
+                try sink.write(Data("x".utf8))
+            }
+        }
+        #expect(result.size == 8)
+    }
+
+    /// Before the first byte, a big file gets time to download: 300 ms a MB here.
+    @Test func aBigFileGetsLongerBeforeItsFirstByte() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var writer = SafeWriter(root: root)
+        writer.stallLimits = Self.quick
+        let result = try await writer.write(relativePath: "a.jpg", expectedSize: 2_000_000) { sink in
+            try await Task.sleep(for: .milliseconds(500))
+            try sink.write(Data(repeating: 1, count: 2_000_000))
+        }
+        #expect(result.size == 2_000_000)
+    }
+
+    /// A write to the destination that never returns is a timeout, which the engine treats
+    /// as a destination that may have gone.
+    @Test func aWriteThatHangsIsATimeout() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let release = Locked(false)
+        defer { release.set(true) }
+        var writer = SafeWriter(root: root)
+        writer.stallLimits = Self.quick
+        writer.duringEachWrite = { while !release.get() { usleep(10_000) } }
+        await #expect(throws: WriteError.destinationGone) {
+            _ = try await writer.write(relativePath: "a.jpg", expectedSize: nil, produce: write("abc"))
+        }
+    }
+
+    @Test func cancellingLetsGoOfAStuckSourceAtOnce() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let release = Locked(false)
+        defer { release.set(true) }
+        let writer = SafeWriter(root: root)
+        let task = Task {
+            try await writer.write(relativePath: "a.jpg", expectedSize: nil) { _ in await Self.hang(until: release) }
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        let started = ContinuousClock.now
+        task.cancel()
+        await #expect(throws: CancellationError.self) { _ = try await task.value }
+        #expect(ContinuousClock.now - started < .seconds(1))
+    }
+}

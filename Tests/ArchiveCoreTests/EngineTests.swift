@@ -2481,3 +2481,91 @@ extension ScanningTests {
         #expect(try rig.ledger.problems(for: "D").isEmpty)
     }
 }
+
+/// Audit findings 4 to 6 (F6, F5, F7 in the audit's proofs).
+@Suite struct UncheckedCaseTests {
+    /// F5: a full check that finds missing copies but can't record them is not done, so the
+    /// app keeps it due and the next run checks again.
+    @Test func aFullCheckThatCantRecordMissingCopiesIsNotDone() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("f5-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("ledger.sqlite")
+        let ledger = try Ledger(url: file)
+        let root = dir.appendingPathComponent("nas")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let source = FakeSource(items: threeItems())
+        let destination = Destination(id: "D", name: "Synology", bookmark: Data())
+        let logged = Locked<[String]>([])
+        func engine(fullCheck: Set<DestinationID>) -> Engine {
+            Engine(ledger: ledger, sources: [source], destinations: [destination],
+                   resolver: FakeResolver(.success(root)), disk: FakeDisk(100 * gb), now: { t0 },
+                   fullCheck: fullCheck, log: { line in logged.update { $0.append(line) } })
+        }
+        let first = engine(fullCheck: [])
+        await first.scanAll()
+        await first.runOnce(full: false)
+        for item in threeItems() { try FileManager.default.removeItem(at: root.appendingPathComponent(path(item))) }
+
+        var db: OpaquePointer?
+        #expect(sqlite3_open(file.path, &db) == SQLITE_OK)
+        let breakIt = "CREATE TRIGGER fail_upd BEFORE UPDATE ON copies BEGIN SELECT RAISE(ABORT, 'broken'); END;"
+        #expect(sqlite3_exec(db, breakIt, nil, nil, nil) == SQLITE_OK)
+        let broken = engine(fullCheck: ["D"])
+        await broken.scanAll()
+        await broken.runOnce(full: false)
+        #expect(await !broken.fullChecksDone.contains("D"))
+        #expect(!logged.get().contains { $0.contains("copying it again") })
+        #expect(logged.get().contains { $0.contains("couldn't record it") })
+
+        #expect(sqlite3_exec(db, "DROP TRIGGER fail_upd;", nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(db)
+        let mended = engine(fullCheck: ["D"])
+        await mended.scanAll()
+        await mended.runOnce(full: false)
+        #expect(await mended.fullChecksDone.contains("D"))
+        for item in threeItems() { #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent(path(item)).path)) }
+    }
+
+    /// F6: a library photo Photos gives no size for can only be checked by its read-back, so
+    /// the run says so in the log, once. Shared Album photos never have a size: not logged.
+    @Test func libraryPhotosWithNoSizeAreLogged() async throws {
+        let unsized = item("u", daysOld: 1, size: 0)
+        let shared = SourceItem(id: "s", kind: .sharedPhoto, scope: "photos", name: "s.jpg", group: "Trip",
+                                date: t0, size: 0, fingerprint: "f")
+        let rig = try Rig(items: [unsized, shared, item("v", daysOld: 2, size: 0), item("w", daysOld: 3)])
+        defer { rig.cleanUp() }
+        rig.source.actualSizes.set(["u": 5, "s": 6, "v": 7])
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
+        let lines = rig.logged.get().filter { $0.contains("gave no file size") }
+        #expect(lines == ["Photos gave no file size for 2 library items copied this run, so each was checked only by reading it back"])
+
+        rig.clock.set(t0.addingTimeInterval(3600))
+        await rig.engine.runOnce(full: false)
+        #expect(rig.logged.get().filter { $0.contains("gave no file size") }.count == 1)
+    }
+
+    /// F7: an export that hands over nothing is given up on, and the run goes on to the rest.
+    @Test func aStuckExportIsGivenUpOnAndTheRunGoesOn() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        let release = Locked(false)
+        defer { release.set(true) }
+        rig.source.exportIgnoresCancellation.set(true)
+        rig.source.duringExport.set { item in
+            guard item.id == "a" else { return }
+            while !release.get() { try? await Task.sleep(for: .milliseconds(10)) }
+        }
+        await rig.engine.setStallLimits(StallLimits(quiet: .milliseconds(200), perMBBeforeFirstByte: .zero,
+                                                    write: .seconds(60)))
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(rig.exists(path(item("b", daysOld: 2))))
+        #expect(rig.exists(path(item("c", daysOld: 3))))
+        #expect(!rig.exists(path(item("a", daysOld: 1))))
+        let problems = try rig.ledger.problems(for: "D")
+        #expect(problems.map(\.reason) == ["Couldn't read it from Photos: Nothing came through for 1 minute."])
+    }
+}

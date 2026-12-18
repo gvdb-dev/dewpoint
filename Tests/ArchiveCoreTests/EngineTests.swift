@@ -2355,6 +2355,46 @@ extension ScanningTests {
         #expect(rig.logged.get().filter { $0.hasSuffix("so checking every copy") }.count == 1)
     }
 
+    @Test func aSourceThatKeepsFailingIsPausedNotListedItemByItem() async throws {
+        let photos = (1...60).map { item("p\($0)", daysOld: $0) }
+        let rig = try Rig(items: photos)
+        defer { rig.cleanUp() }
+        // Photos refuses every one with the same error, as iCloud Photos did with 1005.
+        rig.source.beforeExport.set { _ in
+            throw SourceReadError(NSError(domain: "CloudPhotoLibraryErrorDomain", code: 1005))
+        }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(rig.source.exported.get().count == Engine.sourceFailureLimit)
+        #expect(try rig.ledger.problems(for: "D").count == Engine.sourceFailureLimit)
+        guard case .needsAttention(let text) = await rig.status() else {
+            Issue.record("expected needsAttention, got \(String(describing: await rig.status()))")
+            return
+        }
+        #expect(text.hasPrefix("Photos isn't handing over files just now: "))
+        // The next run tries again.
+        rig.source.beforeExport.set(nil)
+        rig.clock.set(t0.addingTimeInterval(3600))
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(photos.allSatisfy { rig.exists(path($0)) })
+        #expect(await rig.status() == .caughtUp(lastCopy: t0.addingTimeInterval(3600)))
+    }
+
+    @Test func differentReadErrorsDontPauseTheSource() async throws {
+        let photos = (1...40).map { item("p\($0)", daysOld: $0) }
+        let rig = try Rig(items: photos)
+        defer { rig.cleanUp() }
+        // Each file has its own reason (gone, unreadable): those are the files, not the source.
+        rig.source.beforeExport.set { item in
+            if item.id != "p40" { throw SourceReadError(NSError(domain: "Test", code: Int(item.id.dropFirst())!)) }
+        }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(rig.source.exported.get().count == 40)
+        #expect(rig.exists(path(photos[39])))
+    }
+
     @Test func missingCopiesAreFoundOnANormalRun() async throws {
         let rig = try Rig(items: threeItems())
         defer { rig.cleanUp() }

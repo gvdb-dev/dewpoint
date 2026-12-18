@@ -17,6 +17,9 @@ public actor Engine {
     /// Write failures (or timed-out copies) in a row, with no success between, that stop a
     /// destination's run. Failures on the source side don't count.
     static let failureLimit = 5
+    /// Items of one source that fail to be read in a row, all for the same reason, that pause
+    /// that source until the next run (iCloud Photos refusing every download, a full Mac).
+    public static let sourceFailureLimit = 25
     /// Write failures in a row that stop a run even though the destination still takes the
     /// probe file after each `failureLimit` of them: past this, it is not just a few files.
     public static let itemFailureLimit = 25
@@ -109,6 +112,9 @@ public actor Engine {
         /// recorded as the item's problem, unless there is none to tell (a cancelled copy) or
         /// the whole source is shown as needing attention (access denied).
         case skipped(String?)
+        /// The source couldn't hand the item over (`SourceReadError`); like `skipped`, but
+        /// counted, so a source failing every item the same way is paused, not listed item by item.
+        case sourceReadFailed(String)
         /// The write failed at the destination for a reason other than it being gone.
         case failed(Error)
         /// Written, but the ledger could not record it; copied again (a no-op) next run.
@@ -824,6 +830,8 @@ public actor Engine {
         var skipped: Set<ItemKey> = []
         var failuresInARow = 0
         var timeoutsInARow = 0
+        // Per source scope: the last read failure's reason, and how many in a row had it.
+        var readFailures: [String: (reason: String, count: Int)] = [:]
         var fullInStreak = false
         var verifyFailures = 0
         let problemsLast = hitItemFailureLimit.remove(destination.id) == nil
@@ -855,6 +863,7 @@ public actor Engine {
                 publish(progressStatus(for: destination.id), for: destination.id)
                 switch await copy(item, to: destination.id, with: writer, verifyFailures: &verifyFailures) {
                 case .copied:
+                    readFailures[item.scope] = nil
                     failuresInARow = 0
                     timeoutsInARow = 0
                     fullInStreak = false
@@ -865,6 +874,21 @@ public actor Engine {
                 case .skipped(let reason):
                     skipped.insert(ItemKey(item))
                     if let reason { recordProblem(item, at: destination.id, reason) }
+                case .sourceReadFailed(let reason):
+                    skipped.insert(ItemKey(item))
+                    recordProblem(item, at: destination.id, reason)
+                    var streak = readFailures[item.scope] ?? (reason: reason, count: 0)
+                    streak = streak.reason == reason ? (reason, streak.count + 1) : (reason, 1)
+                    readFailures[item.scope] = streak
+                    if streak.count >= Self.sourceFailureLimit,
+                       let index = sources.firstIndex(where: { $0.scope == item.scope }), sourceProblems[index] == nil {
+                        // Its other items wait (see `blocked` above) instead of each failing the same way.
+                        let name = StatusWords.scopeName(item.scope)
+                        let why = reason.hasPrefix("Couldn't read it from \(name): ")
+                            ? String(reason.dropFirst("Couldn't read it from \(name): ".count)) : reason
+                        sourceProblems[index] = "\(name) isn't handing over files just now: \(why) Trying again at the next run."
+                        log?("\(name): \(streak.count) items in a row couldn't be read, all the same way, so its other items wait for the next run")
+                    }
                 case .notRecorded:
                     skipped.insert(ItemKey(item))
                 case .cachingUnsupported:
@@ -1013,7 +1037,7 @@ public actor Engine {
             outcome = .skipped("Gone from the source before it could be copied.")
         } catch let error as SourceReadError {
             // The source's fault, not the destination's: listed, but not counted against it.
-            outcome = .skipped(Self.sourceReadReason(scope: source.scope, error: error.underlying))
+            outcome = .sourceReadFailed(Self.sourceReadReason(scope: source.scope, error: error.underlying))
         } catch WriteError.sizeMismatch {
             outcome = .skipped("Changed at the source while it was being copied.")
         } catch WriteError.verifyFailed {
@@ -1036,7 +1060,7 @@ public actor Engine {
         case .copied, .notRecorded, .skipped(nil):
             // A source that can't be read is logged once, as the status it causes, not per item.
             break
-        case .skipped(let reason?):
+        case .skipped(let reason?), .sourceReadFailed(let reason):
             log("Not copied to \(name): \(item.name): \(reason)")
         case .failed(let error):
             log("Couldn't write to \(name): \(relativePath): \(Self.shortReason(error))")

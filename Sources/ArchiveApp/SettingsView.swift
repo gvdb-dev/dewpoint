@@ -494,6 +494,12 @@ struct GeneralSection: View {
                 NoteLine(symbol: "xmark.octagon.fill", text: error, tint: .red).underRow()
             }
         }
+        SettingsGroup {
+            TileRow("Activity log", subtitle: "Every copy and check, with any errors. Useful to send when asking for help.",
+                    tile: IconTile("doc.text", color: Palette.lowDisk)) {
+                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([model.log.url]) }
+            }
+        }
         if model.pro.canPurchase { ProSection(model: model) }
         AboutCard()
     }

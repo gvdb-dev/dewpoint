@@ -219,16 +219,21 @@ struct RowSwitch: View {
 /// The whole app's state in a word, coloured.
 struct StatePill: View {
     let state: OverallState
+    /// Shows a chevron, when tapping the pill opens the problems.
+    var opens = false
     @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
-        Label(word, systemImage: symbol)
-            .font(.system(size: 11.5, weight: .semibold))
-            .foregroundStyle(tint)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .background(tint.opacity(0.14), in: Capsule())
-            .overlay { if contrast == .increased { Capsule().strokeBorder(tint, lineWidth: 1) } }
+        HStack(spacing: 4) {
+            Label(word, systemImage: symbol)
+            if opens { Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold)) }
+        }
+        .font(.system(size: 11.5, weight: .semibold))
+        .foregroundStyle(tint)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(tint.opacity(0.14), in: Capsule())
+        .overlay { if contrast == .increased { Capsule().strokeBorder(tint, lineWidth: 1) } }
     }
 
     private var word: String {

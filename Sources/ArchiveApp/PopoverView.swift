@@ -48,7 +48,19 @@ struct PopoverView: View {
             Text("DewPoint").font(.system(size: 15, weight: .semibold))
             Spacer()
             if model.settings.setupDone {
-                StatePill(state: model.overallState)
+                if model.overallState == .needsAttention, let id = model.firstDestinationWithProblems {
+                    Button {
+                        model.showProblems(for: id)
+                        open("problems")
+                    } label: {
+                        StatePill(state: model.overallState, opens: true)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Show the problems")
+                    .accessibilityLabel("Needs a look. Show the problems")
+                } else {
+                    StatePill(state: model.overallState)
+                }
             }
         }
     }
@@ -132,11 +144,11 @@ struct DestinationRow: View {
                             SourceLine(count: count)
                         }
                     }
-                    if report.problemCount > 0 {
+                    if problemCount > 0 {
                         Button(action: showProblems) {
                             HStack(spacing: 5) {
                                 Image(systemName: "exclamationmark.triangle.fill")
-                                Text(StatusWords.problems(report.problemCount))
+                                Text(StatusWords.problems(problemCount))
                                 Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold))
                             }
                             .font(.system(size: 11.5, weight: .semibold))
@@ -147,7 +159,7 @@ struct DestinationRow: View {
                             .overlay { if contrast == .increased { Capsule().strokeBorder(.orange, lineWidth: 1) } }
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(StatusWords.problems(report.problemCount))
+                        .accessibilityLabel(StatusWords.problems(problemCount))
                     }
                     if report.auditDue > 0 {
                         NoteLine(symbol: "clock.arrow.circlepath", text: StatusWords.auditDue(report.auditDue))
@@ -164,6 +176,11 @@ struct DestinationRow: View {
         }
         .card()
     }
+
+    /// The same live count that turns the header to Needs a look, so the way into the
+    /// problems is always there when it says so. (The report's own count is only redone
+    /// when a scan or run ends.)
+    private var problemCount: Int { model.problemCount(for: destination.id) }
 
     private func fraction(_ report: DestinationReport) -> Double {
         let total = report.scopeCounts.reduce(0) { $0 + $1.total }

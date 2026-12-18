@@ -173,6 +173,16 @@ final class AppModel {
         StatusWords.lastChecked(settings.lastChecked[destination.id], now: now)
     }
 
+    /// Problems at a destination from sources still copied, as the header counts them.
+    func problemCount(for destination: DestinationID) -> Int {
+        activeProblemCounts[destination] ?? 0
+    }
+
+    /// The first destination with problems to show, for the header's Needs a look.
+    var firstDestinationWithProblems: DestinationID? {
+        activeDestinations.first { problemCount(for: $0.id) > 0 }?.id
+    }
+
     var overallState: OverallState {
         // Nothing can be copied: the menu says why.
         if startupError != nil { return .needsAttention }

@@ -18,11 +18,21 @@ struct SetupView: View {
             .frame(height: min(max(contentHeight, 300), 640))
             Divider()
             HStack(spacing: 8) {
-                Image(systemName: missing == nil ? "checkmark.circle.fill" : "info.circle")
-                    .foregroundStyle(missing == nil ? Color.green : Color.secondary)
-                    .accessibilityHidden(true)
-                Text(missing ?? "Ready. DewPoint starts copying when the destination is there.")
-                    .font(.callout).foregroundStyle(.secondary)
+                if missing == nil, limitedPhotos {
+                    // Setup can finish, but the menu will show Needs a look: said here first.
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .accessibilityHidden(true)
+                    Text("Photos access is limited, so only your files are copied. DewPoint shows Needs a look until you allow full access.")
+                        .font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Image(systemName: missing == nil ? "checkmark.circle.fill" : "info.circle")
+                        .foregroundStyle(missing == nil ? Color.green : Color.secondary)
+                        .accessibilityHidden(true)
+                    Text(missing ?? "Ready. DewPoint starts copying when the destination is there.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
                 Spacer()
                 if model.settings.setupDone {
                     Button("Close") { dismissWindow(id: "setup") }
@@ -46,6 +56,11 @@ struct SetupView: View {
             model.refreshPhotosAccess()
             NSApp.activate()
         }
+    }
+
+    /// Photos is on but limited to some photos: it isn't copied (see `SetupRules`).
+    private var limitedPhotos: Bool {
+        model.settings.photosOn && model.photosAccess == .limited
     }
 
     /// What still has to be picked before setup can finish.

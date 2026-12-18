@@ -45,15 +45,20 @@ struct ProblemsView: View {
                 .card(padding: nil)
             } else {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
+                    // Lazy: thousands of problems (a source failing every item) must not all be
+                    // drawn at once; only the rows on screen are made.
+                    LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(Array(model.problems.enumerated()), id: \.element.listID) { index, problem in
-                            if index > 0 { RowDivider(tile: 30) }
-                            ProblemRow(problem: problem) { model.dismiss(problem) }
+                            VStack(alignment: .leading, spacing: 0) {
+                                if index > 0 { RowDivider(tile: 30) }
+                                ProblemRow(problem: problem) { model.dismiss(problem) }
+                            }
                         }
                     }
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { listHeight = $0 }
                 }
-                .frame(height: min(max(listHeight, 60), 440))
+                // A long list is as tall as allowed, without waiting for every row to be measured.
+                .frame(height: model.problems.count > 12 ? 440 : min(max(listHeight, 60), 440))
                 .card(padding: nil)
             }
         }

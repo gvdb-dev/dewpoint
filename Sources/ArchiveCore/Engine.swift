@@ -64,6 +64,10 @@ public actor Engine {
     private var lastPartialSweeps: [DestinationID: Date] = [:]
     /// Attention text by source index, for sources that could not be read.
     private var sourceProblems: [Int: String] = [:]
+    /// Sources paused for the rest of this run because their items keep failing to be read
+    /// the same way (see `sourceFailureLimit`). Unlike `sourceProblems`, a scan that ends
+    /// meanwhile doesn't lift it; the next run does.
+    private var readPauses: [Int: String] = [:]
     private var pausedForDisk = false
     private var stopRequested = false
     private var running = false
@@ -440,6 +444,7 @@ public actor Engine {
         running = true
         stopRequested = false
         fullChecksDone = []
+        readPauses = [:]
         defer { running = false }
 
         var full = full || fullRequested
@@ -842,6 +847,7 @@ public actor Engine {
                 // attention text says why, and its items aren't tried one by one or listed
                 // as problems.
                 let blocked = Set(sourceProblems.keys.map { sources[$0].scope })
+                    .union(readPauses.keys.map { sources[$0].scope })
                 batch = try ledger.pending(for: destination.id, limit: Self.batchSize + skipped.count,
                                            excluding: blocked, problemsLast: problemsLast)
                     .filter { !skipped.contains(ItemKey($0)) }
@@ -881,12 +887,12 @@ public actor Engine {
                     streak = streak.reason == reason ? (reason, streak.count + 1) : (reason, 1)
                     readFailures[item.scope] = streak
                     if streak.count >= Self.sourceFailureLimit,
-                       let index = sources.firstIndex(where: { $0.scope == item.scope }), sourceProblems[index] == nil {
+                       let index = sources.firstIndex(where: { $0.scope == item.scope }), readPauses[index] == nil {
                         // Its other items wait (see `blocked` above) instead of each failing the same way.
                         let name = StatusWords.scopeName(item.scope)
                         let why = reason.hasPrefix("Couldn't read it from \(name): ")
                             ? String(reason.dropFirst("Couldn't read it from \(name): ".count)) : reason
-                        sourceProblems[index] = "\(name) isn't handing over files just now: \(why) Trying again at the next run."
+                        readPauses[index] = "\(name) isn't handing over files just now: \(why) Trying again at the next run."
                         log?("\(name): \(streak.count) items in a row couldn't be read, all the same way, so its other items wait for the next run")
                     }
                 case .notRecorded:
@@ -976,7 +982,7 @@ public actor Engine {
             return .skipped("Its source is no longer set up.")
         }
         // A source whose scan failed (it can't be read or found) waits (see `run`).
-        if sourceProblems[index] != nil { return .skipped(nil) }
+        if sourceProblems[index] != nil || readPauses[index] != nil { return .skipped(nil) }
         let source = sources[index]
         let relativePath: String
         do {
@@ -1255,6 +1261,7 @@ public actor Engine {
 
     private var currentSourceProblem: String? {
         sourceProblems.keys.sorted().first.flatMap { sourceProblems[$0] }
+            ?? readPauses.keys.sorted().first.flatMap { readPauses[$0] }
     }
 
     /// The error's description, at most 80 characters.

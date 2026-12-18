@@ -849,7 +849,7 @@ private struct Rig {
         #expect(seen.get()["c"] == .copying(remaining: 1, eta: 2))
     }
 
-    @Test func statsRefreshAtMostOncePerSecond() async throws {
+    @Test func statsCountedOnceThenCountedDown() async throws {
         let rig = try Rig(items: threeItems())
         defer { rig.cleanUp() }
         let engine = rig.engine, id = rig.destination.id
@@ -860,8 +860,9 @@ private struct Rig {
         }
         await engine.scanAll()
         await engine.runOnce(full: false)
-        // The clock never moves, so the first count is shown throughout.
-        #expect(seen.get() == Array(repeating: .copying(remaining: 3, eta: nil), count: 3))
+        // The clock never moves, so the ledger is counted once, and each copy takes one off.
+        #expect(seen.get() == [.copying(remaining: 3, eta: nil), .copying(remaining: 2, eta: nil),
+                               .copying(remaining: 1, eta: nil)])
     }
 
     @Test func vanishedMountDoesNotRequeueEverything() async throws {
@@ -2312,18 +2313,23 @@ extension ScanningTests {
     }
 
     @Test func theNewestMissingCopyIsFound() async throws {
-        let items = (1...60).map { item("i\($0)", daysOld: $0) }
+        let items = (1...60).map { item("i\($0)", daysOld: $0 + 1) }
         let rig = try Rig(items: items)
         defer { rig.cleanUp() }
         await rig.engine.scanAll()
         await rig.engine.runOnce(full: false)
-        // As after a NAS is restored from a snapshot taken before the last copy.
-        try FileManager.default.removeItem(at: rig.root.appendingPathComponent(path(items[0])))
+        let newest = item("new", daysOld: 0)
+        rig.source.items.update { $0.append(newest) }
         rig.clock.set(t0.addingTimeInterval(3600))
         await rig.engine.scanAll()
         await rig.engine.runOnce(full: false)
-        #expect(rig.exists(path(items[0])))
-        #expect(rig.source.exported.get().count == 61)
+        // As after a NAS goes back to a snapshot taken before the last copy.
+        try FileManager.default.removeItem(at: rig.root.appendingPathComponent(path(newest)))
+        rig.clock.set(t0.addingTimeInterval(7200))
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(rig.exists(path(newest)))
+        #expect(rig.source.exported.get().count == 62)
     }
 
     @Test func spotCheckSkipsWhenNothingIsMissing() async throws {
@@ -2375,19 +2381,5 @@ extension ScanningTests {
         await rig.engine.runOnce(full: false)
         #expect(await rig.status() == .caughtUp(lastCopy: t0))
         #expect(try rig.ledger.problems(for: "D").isEmpty)
-    }
-
-    @Test func copyingCountsDownBetweenRecounts() async throws {
-        let items = (1...5).map { item("i\($0)", daysOld: $0) }
-        let rig = try Rig(items: items)
-        defer { rig.cleanUp() }
-        let published = Locked<[ArchiveStatus]>([])
-        await rig.engine.setOnPublish { _, status in published.update { $0.append(status) } }
-        await rig.engine.scanAll()
-        await rig.engine.runOnce(full: false)
-        let remaining = published.get().compactMap { status -> Int? in
-            if case .copying(let left, _, _) = status { return left } else { return nil }
-        }
-        #expect(remaining == [5, 4, 3, 2, 1])
     }
 }

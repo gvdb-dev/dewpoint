@@ -31,8 +31,9 @@ public actor Engine {
     static let spotCheckRandom = 15
     /// Copied files checked between yields during a full re-check.
     static let checkChunk = 500
-    /// The remaining count and estimate are refreshed at most this often during a run.
-    static let progressInterval: TimeInterval = 1
+    /// The remaining count and estimate are counted from the ledger at most this often
+    /// during a run (a count reads the whole library); in between, each copy takes one off.
+    static let progressInterval: TimeInterval = 30
     /// A source that can report its changes is still scanned in full at least this often.
     public static let fullScanInterval: TimeInterval = 7 * 86_400
     /// A full Photos scan that finds fewer than this share of the items the ledger has
@@ -78,7 +79,8 @@ public actor Engine {
     /// A full run asked for while another run was going; done when that one finishes.
     private var fullRequested = false
     private var recent: [(bytes: Int64, seconds: TimeInterval)] = []
-    private var progress: [DestinationID: (at: Date, status: ArchiveStatus)] = [:]
+    /// The last count of what is left, and what has been copied since.
+    private var progress: [DestinationID: (at: Date, pending: Int, pendingBytes: Int64)] = [:]
     /// For tests: handed to every writer, see `SafeWriter.beforeReadBack`.
     private var beforeReadBack: (@Sendable (URL) throws -> Void)?
     /// For tests: replaces every writer's `SafeWriter.turnOffCaching`.
@@ -830,6 +832,10 @@ public actor Engine {
                 switch await copy(item, to: destination.id, with: writer, verifyFailures: &verifyFailures) {
                 case .copied:
                     failuresInARow = 0
+                    if let last = progress[destination.id] {
+                        progress[destination.id] = (at: last.at, pending: max(0, last.pending - 1),
+                                                    pendingBytes: max(0, last.pendingBytes - item.size))
+                    }
                 case .skipped(let reason):
                     skipped.insert(ItemKey(item))
                     if let reason { recordProblem(item, at: destination.id, reason) }
@@ -1135,22 +1141,26 @@ public actor Engine {
     private func progressStatus(for destination: DestinationID) -> ArchiveStatus {
         let time = now()
         if let last = progress[destination], time.timeIntervalSince(last.at) < Self.progressInterval {
-            return last.status
+            return copyingStatus(pending: last.pending, pendingBytes: last.pendingBytes)
         }
-        let status = copyingStatus(for: destination)
-        progress[destination] = (at: time, status: status)
-        return status
+        guard let stats = try? ledger.stats(for: destination) else { return copyingStatus(pending: 0, pendingBytes: 0) }
+        progress[destination] = (at: time, pending: stats.pending, pendingBytes: stats.pendingBytes)
+        return copyingStatus(pending: stats.pending, pendingBytes: stats.pendingBytes)
     }
 
     private func copyingStatus(for destination: DestinationID) -> ArchiveStatus {
+        guard let stats = try? ledger.stats(for: destination) else { return copyingStatus(pending: 0, pendingBytes: 0) }
+        return copyingStatus(pending: stats.pending, pendingBytes: stats.pendingBytes)
+    }
+
+    private func copyingStatus(pending: Int, pendingBytes: Int64) -> ArchiveStatus {
         let soFar = !scanningSources.isEmpty
-        guard let stats = try? ledger.stats(for: destination) else { return .copying(remaining: 0, eta: nil, soFar: soFar) }
         let bytes = recent.reduce(Int64(0)) { $0 + $1.bytes }
         let seconds = recent.reduce(0) { $0 + $1.seconds }
         let eta: TimeInterval? = seconds > 0 && bytes > 0
-            ? Double(stats.pendingBytes) / (Double(bytes) / seconds)
+            ? Double(pendingBytes) / (Double(bytes) / seconds)
             : nil
-        return .copying(remaining: stats.pending, eta: eta, soFar: soFar)
+        return .copying(remaining: pending, eta: eta, soFar: soFar)
     }
 
     private func recordRate(bytes: Int64, seconds: TimeInterval) {

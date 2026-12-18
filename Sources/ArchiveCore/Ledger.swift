@@ -468,6 +468,21 @@ public final class Ledger: @unchecked Sendable {
         }
     }
 
+    /// A few copies believed good, for a quick look that they are still there: the
+    /// `newest` copied last (lost first when a NAS goes back to an old snapshot) and
+    /// `random` others. No path twice.
+    public func spotCheckPaths(for destination: DestinationID, newest: Int, random: Int) throws -> [String] {
+        try queue.sync {
+            try query("""
+                SELECT path FROM (SELECT path FROM copies WHERE destination = ?1 AND fingerprint IS NOT NULL
+                                  ORDER BY copied_at DESC LIMIT ?2)
+                UNION
+                SELECT path FROM (SELECT path FROM copies WHERE destination = ?1 AND fingerprint IS NOT NULL
+                                  ORDER BY RANDOM() LIMIT ?3)
+                """, [.text(destination), .int(Int64(newest)), .int(Int64(random))]) { $0.text(0) }
+        }
+    }
+
     /// Copies that are believed good, never-audited first, then oldest audit first.
     public func auditCandidates(for destination: DestinationID, limit: Int) throws -> [(relativePath: String, sha256: String)] {
         try queue.sync {

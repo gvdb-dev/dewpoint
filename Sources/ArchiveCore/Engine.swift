@@ -25,6 +25,10 @@ public actor Engine {
     /// The most time one caught-up run spends checking copies, so new copies and other
     /// destinations come first; the next caught-up run goes on where it stopped.
     static let auditSlice: TimeInterval = 15 * 60
+    /// Copies looked for at the start of each run (the newest, then some at random); one
+    /// missing starts a check of every copy, so an emptied or replaced folder isn't caught up.
+    static let spotCheckNewest = 5
+    static let spotCheckRandom = 15
     /// Copied files checked between yields during a full re-check.
     static let checkChunk = 500
     /// The remaining count and estimate are refreshed at most this often during a run.
@@ -767,7 +771,12 @@ public actor Engine {
             // A leftover temp file is harmless; carry on copying.
         }
 
-        if full || fullChecksDue.contains(destination.id) {
+        var checkAll = full || fullChecksDue.contains(destination.id)
+        if !checkAll, spotCheckFindsMissing(destination, root: root) {
+            log?("\(destination.name): copies DewPoint made are missing there, so checking every copy")
+            checkAll = true
+        }
+        if checkAll {
             publish(.checking, for: destination.id)
             switch await requeueMissing(for: destination, root: root) {
             case .gone:
@@ -1075,6 +1084,19 @@ public actor Engine {
             await Task.yield()
         }
         return .done
+    }
+
+    /// Whether any of a few copies is plainly missing (ENOENT) while the root is there. Any
+    /// other error is no answer: the run goes on as usual, and the next run looks again.
+    private func spotCheckFindsMissing(_ destination: Destination, root: URL) -> Bool {
+        guard let paths = try? ledger.spotCheckPaths(for: destination.id, newest: Self.spotCheckNewest,
+                                                     random: Self.spotCheckRandom) else { return false }
+        do {
+            for path in paths where try !fileExists(root.appendingPathComponent(path)) {
+                return try fileExists(root)
+            }
+        } catch {}
+        return false
     }
 
     /// Asked when the full check runs into something odd. Either way the check stops.

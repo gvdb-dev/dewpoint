@@ -77,6 +77,10 @@ final class AppModel {
     /// The latest disk floor handed to the engine, in order.
     @ObservationIgnored private var floorUpdate: Task<Void, Never>?
     @ObservationIgnored private let floorSettle = Coalescer(delay: AppModel.settleTime)
+    /// The disk floor was lowered during a run: if a destination is still paused for low
+    /// disk when it ends, a run follows (the engine tries again within a run only while
+    /// its copying is going, not while it waits for the scans).
+    @ObservationIgnored private var floorRetryQueued = false
     /// A run that is going should stop after its current file (new settings are waiting).
     @ObservationIgnored private var stopWanted = false
     /// When each destination was last looked for.
@@ -269,7 +273,11 @@ final class AppModel {
             runPending = false
             if fullQueued {
                 fullQueued = false
+                floorRetryQueued = false
                 startRun(full: true, reason: "Check everything")
+            } else if floorRetryQueued {
+                floorRetryQueued = false
+                if anyPausedForDisk { startRun(full: false, reason: "new disk floor") }
             }
         }
         guard let engine, !stopWanted else {
@@ -706,11 +714,19 @@ final class AppModel {
 
     private func diskFloorSettled() {
         log.write("Pause below \(settings.diskFloorGB) GB free")
-        let paused = activeDestinations.contains {
+        guard anyPausedForDisk else { return }
+        if runPending {
+            floorRetryQueued = true
+        } else {
+            startRun(full: false, reason: "new disk floor")
+        }
+    }
+
+    private var anyPausedForDisk: Bool {
+        activeDestinations.contains {
             if case .pausedLowDisk = statuses[$0.id] { return true }
             return false
         }
-        if paused { startRun(full: false, reason: "new disk floor") }
     }
 
     func finishSetup() {

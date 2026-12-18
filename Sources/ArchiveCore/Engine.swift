@@ -166,10 +166,15 @@ public actor Engine {
     }
 
     /// A new disk floor, from Settings: the next file is checked against it. Changing it
-    /// needs no new engine, so a run going on carries on.
+    /// needs no new engine, so a run going on carries on, and a lower one has the run try
+    /// again, before it ends, each destination it paused for low disk.
     public func setFloor(_ bytes: Int64) {
+        if bytes < floor, running { floorLowered = true }
         floor = bytes
     }
+
+    /// The floor was lowered during the run going on (see `setFloor`).
+    private var floorLowered = false
 
     /// For tests: runs on each temp file just before it is read back.
     func setBeforeReadBack(_ hook: (@Sendable (URL) throws -> Void)?) {
@@ -471,6 +476,7 @@ public actor Engine {
         }
         running = true
         stopRequested = false
+        floorLowered = false
         fullChecksDone = []
         readPauses = [:]
         unsizedCopies = 0
@@ -491,6 +497,7 @@ public actor Engine {
                 }
             }
             await resumeWhenBack(away, full: full, albums: &albums)
+            await retryPausedForDisk(full: full, albums: &albums)
             guard fullRequested, !halted else { break }
             fullRequested = false
             full = true
@@ -549,6 +556,20 @@ public actor Engine {
                 }
             }
             away = stillAway
+        }
+    }
+
+    /// The floor was lowered during this run: each destination it paused for low disk is
+    /// run again (and again if the floor is lowered meanwhile).
+    private func retryPausedForDisk(full: Bool, albums: inout [(file: String, ids: [String])]?) async {
+        while floorLowered, !halted {
+            floorLowered = false
+            for destination in destinations {
+                if halted { break }
+                guard case .pausedLowDisk = ownStatuses[destination.id] else { continue }
+                log?("\(destination.name): the disk floor was lowered, carrying on")
+                _ = await runAndPublish(destination, full: full, albums: &albums)
+            }
         }
     }
 
@@ -1198,7 +1219,10 @@ public actor Engine {
         let ledger = ledger
         let id = destination.id
         let read = Task.detached(priority: .utility) { try? ledger.auditCandidates(for: id, limit: Int.max) }
-        guard let copies = await read.value else { return .cutShort }
+        let candidates = await read.value
+        // A stop waits for this one read (it can't be cut off part way, and the ledger
+        // answers nothing else meanwhile), but not for anything after it.
+        guard let copies = candidates, !stopRequested else { return .cutShort }
         let exists = fileExists
         var topsLookedAt: Set<String> = []
         var start = 0

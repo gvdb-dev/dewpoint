@@ -293,6 +293,46 @@ private struct Rig {
         #expect(raised.source.exported.get().isEmpty)
     }
 
+    /// The floor lowered while the run copies to another destination: the destination it
+    /// paused for low disk is run again before the run ends, not left paused until the next.
+    @Test func aFloorLoweredDuringARunResumesADestinationItPaused() async throws {
+        let roots = try ["A", "B"].map { name -> URL in
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("engine-\(name)-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            return url
+        }
+        defer { roots.forEach { try? FileManager.default.removeItem(at: $0) } }
+        let ledger = try Ledger(url: URL(fileURLWithPath: ":memory:"))
+        let source = FakeSource(items: threeItems())
+        let engine = Locked<Engine?>(nil)
+        let lowered = Locked(false)
+        // Settings lowers the floor as the run reaches B (A has paused by then).
+        let resolver = FloorLoweringResolver(roots: roots, engine: engine, lowered: lowered)
+        let made = Engine(ledger: ledger, sources: [source],
+                          destinations: [Destination(id: "A", name: "Synology", bookmark: Data()),
+                                         Destination(id: "B", name: "Backup Disk", bookmark: Data())],
+                          resolver: resolver, disk: FakeDisk(19 * gb), now: { t0 })
+        engine.set(made)
+        await made.scanAll()
+        await made.runOnce(full: false)
+        #expect(lowered.get())
+        for root in roots {
+            #expect(threeItems().allSatisfy { FileManager.default.fileExists(atPath: root.appendingPathComponent(path($0)).path) })
+        }
+        #expect(await made.statuses["A"] == .caughtUp(lastCopy: t0))
+        #expect(await made.statuses["B"] == .caughtUp(lastCopy: t0))
+
+        // Raised, or lowered with no run going: nothing is run by the engine itself.
+        let idle = try Rig(items: threeItems(), free: 19 * gb)
+        defer { idle.cleanUp() }
+        await idle.engine.scanAll()
+        await idle.engine.runOnce(full: false)
+        await idle.engine.setFloor(10 * gb)
+        #expect(idle.source.exported.get().isEmpty)
+        #expect(await idle.status() == .pausedLowDisk(free: 19 * gb))
+    }
+
     @Test func lowDiskPausesAndResumes() async throws {
         let rig = try Rig(items: threeItems(), free: 19 * gb)
         defer { rig.cleanUp() }
@@ -2783,5 +2823,21 @@ extension ScanningTests {
         await engine.runOnce(full: false)
         #expect(verified.get() == ["a": 0, "b": 0, "c": 0])
         #expect(await engine.reports[id]?.scopeCounts.first?.verified == 3)
+    }
+}
+
+/// Resolves A and B to their folders; the first time B is resolved, lowers the engine's
+/// floor to 10 GB first, as Settings would during a run.
+private struct FloorLoweringResolver: DestinationResolver {
+    let roots: [URL]
+    let engine: Locked<Engine?>
+    let lowered: Locked<Bool>
+
+    func resolve(_ d: Destination) async -> Result<URL, DestinationProblem> {
+        if d.id == "B", !lowered.get() {
+            lowered.set(true)
+            await engine.get()?.setFloor(10 * gb)
+        }
+        return .success(roots[d.id == "A" ? 0 : 1])
     }
 }

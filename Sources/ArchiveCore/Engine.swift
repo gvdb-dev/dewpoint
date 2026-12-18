@@ -568,6 +568,14 @@ public actor Engine {
             } else {
                 publish(status, for: destination.id)
             }
+        } else if !halted, let stats = try? ledger.stats(for: destination.id),
+                  let count = try? ledger.unreadableCount(for: destination.id) {
+            // What was published came before the audit: a copy it couldn't read (or could
+            // again) changes it.
+            let lastCopy = (try? ledger.lastCopy(for: destination.id)) ?? nil
+            let after: ArchiveStatus = stats.pending + count == 0
+                ? .caughtUp(lastCopy: lastCopy) : .copiedAllBut(failed: stats.pending + count, lastCopy: lastCopy)
+            if after != caughtUp { publish(after, for: destination.id) }
         }
     }
 
@@ -875,11 +883,15 @@ public actor Engine {
         // A cancelled run's scans may have been cut short, so it is never caught up.
         if scanningSources.isEmpty, !Task.isCancelled, let stats = try? ledger.stats(for: destination.id) {
             let lastCopy = (try? ledger.lastCopy(for: destination.id)) ?? nil
-            if stats.pending == 0 { return .caughtUp(lastCopy: lastCopy) }
+            // A copy that couldn't be read back isn't known to be good, so it isn't caught up.
+            let unreadable = (try? ledger.unreadableCount(for: destination.id)) ?? 0
+            if stats.pending == 0 {
+                return unreadable == 0 ? .caughtUp(lastCopy: lastCopy) : .copiedAllBut(failed: unreadable, lastCopy: lastCopy)
+            }
             // Every item still pending was tried in this run and failed: nothing more can
             // be done now, so the lists, checksums and audit go ahead (see `finish`).
             if !stopRequested, onlyFailedLeft(for: destination.id, skipped: skipped) {
-                return .copiedAllBut(failed: stats.pending, lastCopy: lastCopy)
+                return .copiedAllBut(failed: stats.pending + unreadable, lastCopy: lastCopy)
             }
         }
         return copyingStatus(for: destination.id)

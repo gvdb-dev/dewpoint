@@ -560,6 +560,18 @@ public final class Ledger: @unchecked Sendable {
         }
     }
 
+    /// Copies of the current version that the last audit could not read and whose problem
+    /// is still listed: not known to be good, so not caught up. A dismissed one counts as good.
+    public func unreadableCount(for destination: DestinationID) throws -> Int {
+        try queue.sync {
+            Int(try query("""
+                SELECT COUNT(*) FROM copies c JOIN items i ON c.item_id = i.id AND c.kind = i.kind
+                WHERE c.destination = ? AND c.audit_ok = 0 AND c.last_error IS NOT NULL
+                  AND c.fingerprint = i.fingerprint AND i.removed_at IS NULL
+                """, [.text(destination)]) { $0.int(0) }.first ?? 0)
+        }
+    }
+
     // MARK: Completeness
 
     /// Per scope, the items the latest scan saw, and how many of them have a verified copy

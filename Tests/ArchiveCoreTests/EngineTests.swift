@@ -477,11 +477,13 @@ private struct Rig {
         let b = threeItems()[0]
         try FileManager.default.removeItem(at: rig.root.appendingPathComponent(path(b)))
 
+        // A normal run's spot check finds it (see AuditFixTests); a full run checks every copy.
         await rig.engine.runOnce(full: false)
-        #expect(rig.source.exported.get() == ["a", "b", "c"])
+        #expect(rig.source.exported.get() == ["a", "b", "c", "b"])
+        try FileManager.default.removeItem(at: rig.root.appendingPathComponent(path(b)))
 
         await rig.engine.runOnce(full: true)
-        #expect(rig.source.exported.get() == ["a", "b", "c", "b"])
+        #expect(rig.source.exported.get() == ["a", "b", "c", "b", "b"])
         #expect(rig.exists(path(b)))
         #expect(await rig.status() == .caughtUp(lastCopy: t0))
     }
@@ -923,10 +925,16 @@ private struct Rig {
         await engine.runOnce(full: false)
         #expect(rig.exists(path(b)))
         #expect(await engine.fullChecksDone == [rig.destination.id])
-        // Once only.
+        // Once only: a file missing later is found by the spot check, not a full check asked for again.
         try FileManager.default.removeItem(at: rig.root.appendingPathComponent(path(b)))
-        await engine.runOnce(full: false)
-        #expect(!rig.exists(path(b)))
+        let logged = Locked<[String]>([])
+        let again = Engine(ledger: rig.ledger, sources: [rig.source], destinations: [rig.destination],
+                           resolver: rig.resolver, disk: rig.disk, now: { t0 },
+                           log: { line in logged.update { $0.append(line) } })
+        await again.scanAll()
+        await again.runOnce(full: false)
+        #expect(await engine.fullChecksDone == [rig.destination.id])
+        #expect(logged.get().contains { $0.contains("copies DewPoint made are missing there") })
     }
 
     @Test func fullChecksDoneAreOnlyThoseAskedForAndOnlyThisRun() async throws {
@@ -2219,5 +2227,167 @@ extension ScanningTests {
         await rig.engine.scanAndRun(full: false)
         #expect(await rig.status() == .waiting(lastSeen: nil))
         #expect(!rig.logged.get().contains { $0.hasSuffix("back, carrying on") })
+    }
+}
+
+/// Fixes from the pattern audit of 18 Dec 2026 (group A).
+@Suite struct AuditFixTests {
+    @Test func stuckNewestItemsDontBlockOlderOnes() async throws {
+        let stuck = (1...5).map { item("p\($0)", daysOld: $0) }
+        let old = (1...10).map { item("o\($0)", daysOld: 10 + $0) }
+        let rig = try Rig(items: stuck + old)
+        defer { rig.cleanUp() }
+        await failWrites(rig.engine) { id in id.hasPrefix("p") ? POSIXError(.EIO) : nil }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(old.allSatisfy { rig.exists(path($0)) })
+        #expect(await rig.status() == .copiedAllBut(failed: 5, lastCopy: t0))
+        #expect(try rig.ledger.problems(for: "D").count == 5)
+    }
+
+    @Test func itemsWithProblemsAreTriedLast() async throws {
+        let stuck = (1...5).map { item("p\($0)", daysOld: $0) }
+        let rig = try Rig(items: stuck)
+        defer { rig.cleanUp() }
+        await failWrites(rig.engine) { id in id.hasPrefix("p") ? POSIXError(.EIO) : nil }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        // An older item arrives: it goes before the five that failed last time.
+        rig.source.items.update { $0.append(item("n", daysOld: 30)) }
+        rig.source.exported.set([])
+        rig.clock.set(t0.addingTimeInterval(3600))
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(rig.source.exported.get().first == "n")
+        #expect(rig.exists(path(item("n", daysOld: 30))))
+    }
+
+    @Test func endlessFailuresStillNeedAttention() async throws {
+        let items = (1...40).map { item("i\($0)", daysOld: $0) }
+        let rig = try Rig(items: items)
+        defer { rig.cleanUp() }
+        await failWrites(rig.engine) { _ in POSIXError(.EIO) }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(rig.source.exported.get().count == Engine.itemFailureLimit)
+        guard case .needsAttention(let text) = await rig.status() else {
+            Issue.record("expected needsAttention, got \(String(describing: await rig.status()))")
+            return
+        }
+        #expect(text.hasPrefix("Copying to Synology keeps failing: "))
+        #expect(!text.contains("full"))
+    }
+
+    @Test func aGoneDestinationAtTheLimitWaits() async throws {
+        let items = (1...7).map { item("i\($0)", daysOld: $0) }
+        let rig = try Rig(items: items)
+        defer { rig.cleanUp() }
+        let resolver = rig.resolver
+        await failWrites(rig.engine) { id in
+            if id == "i5" { resolver.result.set(.failure(.away)) }
+            return POSIXError(.EIO)
+        }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(rig.source.exported.get().count == 5)
+        guard case .waiting = await rig.status() else {
+            Issue.record("expected waiting, got \(String(describing: await rig.status()))")
+            return
+        }
+    }
+
+    @Test func missingCopiesAreFoundOnANormalRun() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        for i in threeItems() { try FileManager.default.removeItem(at: rig.root.appendingPathComponent(path(i))) }
+        try? FileManager.default.removeItem(at: rig.root.appendingPathComponent("SHA256SUMS"))
+        rig.clock.set(t0.addingTimeInterval(3600))
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(rig.source.exported.get().count == 6)
+        #expect(threeItems().allSatisfy { rig.exists(path($0)) })
+        #expect(await rig.status() == .caughtUp(lastCopy: t0.addingTimeInterval(3600)))
+    }
+
+    @Test func theNewestMissingCopyIsFound() async throws {
+        let items = (1...60).map { item("i\($0)", daysOld: $0) }
+        let rig = try Rig(items: items)
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        // As after a NAS is restored from a snapshot taken before the last copy.
+        try FileManager.default.removeItem(at: rig.root.appendingPathComponent(path(items[0])))
+        rig.clock.set(t0.addingTimeInterval(3600))
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(rig.exists(path(items[0])))
+        #expect(rig.source.exported.get().count == 61)
+    }
+
+    @Test func spotCheckSkipsWhenNothingIsMissing() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        rig.clock.set(t0.addingTimeInterval(3600))
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(rig.source.exported.get().count == 3)
+        #expect(!rig.logged.get().contains { $0.contains("copying it again") })
+    }
+
+    @Test func spotCheckOnAGoneShareQueuesNothing() async throws {
+        let rig = try Rig(items: threeItems())
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        rig.statFails.set(true)
+        rig.clock.set(t0.addingTimeInterval(3600))
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(try rig.ledger.stats(for: "D").pending == 0)
+        #expect(rig.source.exported.get().count == 3)
+    }
+
+    @Test func anUnreadableCopyIsNotCaughtUp() async throws {
+        let rig = try Rig(items: [item("a", daysOld: 1), item("b", daysOld: 2)])
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        rig.clock.set(t0.addingTimeInterval(31 * 86_400))
+        let url = rig.root.appendingPathComponent(path(item("b", daysOld: 2)))
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: url.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path) }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .copiedAllBut(failed: 1, lastCopy: t0))
+        // The next run doesn't check it again yet, and still doesn't call it caught up.
+        rig.clock.set(t0.addingTimeInterval(31 * 86_400 + 3600))
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .copiedAllBut(failed: 1, lastCopy: t0))
+        // Readable again: the next check finds it good, and it is caught up straight away.
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
+        rig.clock.set(t0.addingTimeInterval(31 * 86_400 + 7200))
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
+        #expect(try rig.ledger.problems(for: "D").isEmpty)
+    }
+
+    @Test func copyingCountsDownBetweenRecounts() async throws {
+        let items = (1...5).map { item("i\($0)", daysOld: $0) }
+        let rig = try Rig(items: items)
+        defer { rig.cleanUp() }
+        let published = Locked<[ArchiveStatus]>([])
+        await rig.engine.setOnPublish { _, status in published.update { $0.append(status) } }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        let remaining = published.get().compactMap { status -> Int? in
+            if case .copying(let left, _, _) = status { return left } else { return nil }
+        }
+        #expect(remaining == [5, 4, 3, 2, 1])
     }
 }

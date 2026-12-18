@@ -144,6 +144,10 @@ public final class Ledger: @unchecked Sendable {
 
     /// Brings a ledger made by older code up to `schemaVersion`, one step at a time, each
     /// step with its new version number in one transaction.
+    ///
+    /// The `copies_sums_*` triggers live in the ledger file and write to `state`: a step that
+    /// drops, rebuilds or renames `copies` or `state` (or their columns) must drop them first
+    /// and let `init` make them again, or every copy write fails, in older builds too.
     private func migrate() throws {
         let version = Int(try query("PRAGMA user_version", []) { $0.int(0) }.first ?? 0)
         guard version < Self.migrations.count else { return }

@@ -40,7 +40,8 @@ public actor Engine {
     /// A source that can report its changes is still scanned in full at least this often.
     public static let fullScanInterval: TimeInterval = 7 * 86_400
     /// A full Photos scan that finds fewer than this share of the items the ledger has
-    /// (or none) marks nothing removed: more likely a Photos hiccup than a mass deletion.
+    /// marks nothing removed: more likely a Photos hiccup than a mass deletion. A full scan
+    /// of any source that finds nothing, where the ledger has items, marks nothing removed.
     static let photosScanFloor = 0.5
 
     private let ledger: Ledger
@@ -355,11 +356,14 @@ public actor Engine {
                 }
             }
             var liveBefore: Int?
+            // Only Photos is held to a floor: files leave a folder by the hundred on purpose.
+            let isPhotos = tracking != nil && source.kinds.contains(.photo)
             if completeKinds == nil {
                 token = await tracking?.changeToken()
-                if tracking != nil, source.kinds.contains(.photo) {
-                    liveBefore = try? ledger.liveItemCount(scope: source.scope)
-                }
+                // Photos, and also iCloud Drive and folders: an iCloud Drive still syncing on a
+                // new Mac, or a folder briefly empty, lists nothing, and marking every file
+                // removed would drop the counts to nothing and leave a missing copy unqueued.
+                liveBefore = try? ledger.liveItemCount(scope: source.scope)
                 log?("\(name): full scan started")
                 try await source.scan(into: recorder)
             }
@@ -367,7 +371,8 @@ public actor Engine {
             try Task.checkCancellation()
             // Found: items recorded, and assets seen whose files couldn't be listed this time.
             let found = recorder.count + recorder.leftAsTheyWere
-            if let liveBefore, found == 0 || Double(found) < Double(liveBefore) * Self.photosScanFloor {
+            if let liveBefore, found == 0 && (isPhotos || liveBefore > 0)
+                || isPhotos && Double(found) < Double(liveBefore) * Self.photosScanFloor {
                 // What it found is kept (it is only ever added); nothing is marked removed, and
                 // the change token stays, so the next scan is in full again.
                 log?("\(name): full scan found \(ScopeCount.grouped(found)) of "

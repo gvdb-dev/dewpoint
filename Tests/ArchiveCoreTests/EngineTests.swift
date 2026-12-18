@@ -1528,9 +1528,9 @@ private struct Rig {
         #expect(try Data(contentsOf: file) == (try expected()))
     }
 
-    /// An iCloud Drive scan that finds nothing (on a new Mac, still syncing) marks its files
-    /// removed but touches nothing at the destination; found again as they were, they are
-    /// live again, and nothing is copied again.
+    /// An iCloud Drive scan that finds nothing (on a new Mac, still syncing) marks nothing
+    /// removed and touches nothing at the destination; found again as they were, nothing is
+    /// copied again. A scan that finds some is taken as it is: no floor, unlike Photos.
     @Test func emptyDriveScanLeavesTheDestinationAlone() async throws {
         let files = [item("d1", daysOld: 4, kind: .driveFile, scope: "drive"),
                      item("d2", daysOld: 5, kind: .driveFile, scope: "drive")]
@@ -1554,7 +1554,9 @@ private struct Rig {
         rig.clock.set(t0.addingTimeInterval(3600))
         await rig.engine.scanAll()
         await rig.engine.runOnce(full: false)
-        #expect(try rig.ledger.stats(for: rig.destination.id).removedAtSource == 2)
+        #expect(try rig.ledger.stats(for: rig.destination.id).removedAtSource == 0)
+        #expect(try rig.ledger.liveItemCount(scope: "drive") == 2)
+        #expect(rig.logged.get().contains("iCloud Drive: full scan found 0 of 2 items, so nothing was marked removed"))
         #expect(try snapshot() == before)
 
         drive.items.set(files)
@@ -1566,6 +1568,11 @@ private struct Rig {
         #expect(drive.exported.get().sorted() == ["d1", "d2"])
         #expect(try snapshot() == before)
         #expect(await rig.status() == .caughtUp(lastCopy: t0))
+
+        drive.items.set([files[0]])
+        await rig.engine.scanAll()
+        #expect(try rig.ledger.stats(for: rig.destination.id).removedAtSource == 1)
+        #expect(try rig.ledger.liveItemCount(scope: "drive") == 1)
     }
 
     @Test func sumsWaitUntilCaughtUp() async throws {

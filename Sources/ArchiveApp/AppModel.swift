@@ -89,6 +89,8 @@ final class AppModel {
     @ObservationIgnored private var rerunAfterRebuild: Bool?
     @ObservationIgnored private var notices = AttentionNotices()
     @ObservationIgnored private var savedSettings: Data?
+    /// False when `settings.json` is there but couldn't be used: saving would replace it.
+    @ObservationIgnored private var canSaveSettings = true
     @ObservationIgnored private var lastReminderCheck: Date?
     @ObservationIgnored private var loginStatusTick = 0
 
@@ -100,10 +102,14 @@ final class AppModel {
         self.log = log
         #if DEBUG
         let demo = DemoMode.isOn ? DemoState(now: DemoMode.now ?? Date()) : nil
-        settings = demo?.settings ?? AppFiles.loadSettings(log: log)
+        let loaded = demo.map { SettingsFile.Loaded(settings: $0.settings, canSave: true) } ?? AppFiles.loadSettings(log: log)
         #else
-        settings = AppFiles.loadSettings(log: log)
+        let loaded = AppFiles.loadSettings(log: log)
         #endif
+        settings = loaded.settings
+        canSaveSettings = loaded.canSave
+        // Settings that are there but couldn't be used: nothing is copied (see `startRun`).
+        startupError = loaded.problem
         awake = AppFiles.loadAwakeClock()
         photosAccess = DemoMode.isOn ? .authorized : PHPhotoLibrary.authorizationStatus(for: .readWrite)
         sourceAccess = SourceAccess(log: log)
@@ -122,6 +128,7 @@ final class AppModel {
                 let message = error as? LedgerError == .newerVersion
                     ? LedgerError.newerVersion.localizedDescription
                     : "DewPoint couldn't open its list of copies, so it won't copy anything: \(error)"
+                // In place of any settings problem: nothing is copied either way.
                 startupError = message
                 log.write(message)
             }
@@ -684,6 +691,7 @@ final class AppModel {
 
     /// Writes `settings.json`, only when something changed since the last write.
     func save() {
+        guard canSaveSettings else { return }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(settings), data != savedSettings else { return }

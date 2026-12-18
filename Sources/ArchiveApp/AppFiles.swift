@@ -29,18 +29,11 @@ enum AppFiles {
         try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
     }
 
-    /// The saved settings, or the defaults if there are none. A file that can't be read is
-    /// kept aside under a new name, never overwritten.
-    static func loadSettings(log: ActivityLog) -> AppSettings {
-        guard FileManager.default.fileExists(atPath: settings.path) else { return AppSettings() }
-        do {
-            return try JSONDecoder().decode(AppSettings.self, from: Data(contentsOf: settings))
-        } catch {
-            let aside = support.appendingPathComponent("settings-unreadable-\(UUID().uuidString).json")
-            try? FileManager.default.moveItem(at: settings, to: aside)
-            log.write("Couldn't read the settings (\(error)); kept them as \(aside.lastPathComponent) and started afresh")
-            return AppSettings()
-        }
+    /// The saved settings, or the defaults if there are none (see `SettingsFile`).
+    static func loadSettings(log: ActivityLog) -> SettingsFile.Loaded {
+        let loaded = SettingsFile.load(from: settings)
+        if let line = loaded.logLine { log.write(line) }
+        return loaded
     }
 
     /// True if written.

@@ -150,7 +150,7 @@ extension DisplayRules {
     }
 
     /// Where the header's Needs a look leads, from each destination shown (in order) with its
-    /// name, status and count of listed problems, and the scopes of the sources copied. A
+    /// name, status and count of problems that need a look, and the scopes of the sources copied. A
     /// cause with a fix comes first (it holds up everything else, and its problems are not
     /// listed), then the first destination with problems. Nil: nothing to open, so the header
     /// isn't a button.

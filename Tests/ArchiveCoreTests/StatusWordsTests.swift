@@ -18,22 +18,18 @@ import Testing
     @Test func copiedAllBut() {
         #expect(words(.copiedAllBut(failed: 3, lastCopy: ago(60))) == "Copied all but 3. See Problems.")
         #expect(words(.copiedAllBut(failed: 1_240, lastCopy: nil)) == "Copied all but 1,240. See Problems.")
-        // Not caught up: the icon shows attention even with every problem dismissed.
-        #expect(StatusWords.overall([.copiedAllBut(failed: 1, lastCopy: nil)], hasProblems: false) == .needsAttention)
-        #expect(StatusWords.overall([.caughtUp(lastCopy: nil), .copiedAllBut(failed: 1, lastCopy: nil)],
-                                    hasProblems: false) == .needsAttention)
         #expect(DisplayRules.presence(from: .copiedAllBut(failed: 1, lastCopy: nil)) == .present)
     }
 
-    /// With every problem dismissed there is nothing to see in Problems: the words say what happens instead.
-    @Test func copiedAllButWithNothingListed() {
+    /// With nothing that needs a look, the words say what happens instead.
+    @Test func copiedAllButWithNothingToLookAt() {
         let status = ArchiveStatus.copiedAllBut(failed: 3, lastCopy: nil)
-        #expect(StatusWords.text(status, destination: "Synology", now: now, problemsListed: false)
-                == "Copied all but 3. They're tried again on the next run.")
-        #expect(StatusWords.text(status, destination: "Synology", now: now, problemsListed: true)
+        #expect(StatusWords.text(status, destination: "Synology", now: now, needsLook: false)
+                == "Copied all but 3. They'll be tried again.")
+        #expect(StatusWords.text(status, destination: "Synology", now: now, needsLook: true)
                 == "Copied all but 3. See Problems.")
         // Only that state changes.
-        #expect(StatusWords.text(.caughtUp(lastCopy: nil), destination: "Synology", now: now, problemsListed: false)
+        #expect(StatusWords.text(.caughtUp(lastCopy: nil), destination: "Synology", now: now, needsLook: false)
                 == StatusWords.caughtUp)
     }
 

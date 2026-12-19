@@ -7,7 +7,8 @@ public enum ArchiveStatus: Equatable, Sendable {
     case caughtUp(lastCopy: Date?)
     /// Everything was tried and only items that failed in this run (each listed as a
     /// problem) are left. The lists and checksums are written and copies checked, as when
-    /// caught up, but it is not caught up: not safe to switch off, and shown as attention.
+    /// caught up, but it is not caught up: not safe to switch off. The failed items are tried
+    /// again on the next run; attention only once one needs a look (`ItemProblem.needsLook`).
     case copiedAllBut(failed: Int, lastCopy: Date?)
     /// Scanning the sources for new files, or (in a full run) checking every copy is still
     /// at the destination. Not yet known to be caught up.
@@ -105,9 +106,13 @@ public struct ItemProblem: Equatable, Sendable {
     public var kind: ItemKind
     /// Still in its source (so tried again on the next run), or gone from it.
     public var inSource: Bool
+    /// Not just tried again by itself: it has kept failing, won't be tried again, its copy
+    /// is bad, or only the user can fix it.
+    public var needsLook: Bool
 
     public init(name: String, scope: String, reason: String, when: Date, itemID: String, kind: ItemKind,
-                inSource: Bool = true) {
+                inSource: Bool = true, needsLook: Bool = true) {
+        self.needsLook = needsLook
         self.inSource = inSource
         self.name = name
         self.scope = scope

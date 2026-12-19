@@ -170,11 +170,11 @@ struct DestinationRow: View {
                             SourceLine(count: count)
                         }
                     }
-                    if problemCount > 0 {
+                    if needsLookCount > 0 {
                         Button(action: showProblems) {
                             HStack(spacing: 5) {
                                 Image(systemName: "exclamationmark.triangle.fill")
-                                Text(StatusWords.problems(problemCount))
+                                Text(StatusWords.problems(needsLookCount))
                                 Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold))
                             }
                             .font(.system(size: 11.5, weight: .semibold))
@@ -185,7 +185,15 @@ struct DestinationRow: View {
                             .overlay { if contrast == .increased { Capsule().strokeBorder(.orange, lineWidth: 1) } }
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(StatusWords.problems(problemCount))
+                        .accessibilityLabel(StatusWords.problems(needsLookCount))
+                    }
+                    // Nothing to do about these, so no warning: only a quiet way to see them.
+                    if tryAgainCount > 0 {
+                        Button(action: showProblems) {
+                            NoteLine(symbol: "arrow.clockwise", text: StatusWords.toTryAgain(tryAgainCount))
+                        }
+                        .buttonStyle(.plain)
+                        .help("DewPoint tries these again by itself. Click to see them.")
                     }
                     if report.auditDue > 0 {
                         NoteLine(symbol: "clock.arrow.circlepath", text: StatusWords.auditDue(report.auditDue))
@@ -206,7 +214,10 @@ struct DestinationRow: View {
     /// The same live count that turns the header to Needs a look, so the way into the
     /// problems is always there when it says so. (The report's own count is only redone
     /// when a scan or run ends, and every 30 s of copying.)
-    private var problemCount: Int { model.problemCount(for: destination.id) }
+    private var needsLookCount: Int { model.needsLookCount(for: destination.id) }
+
+    /// Failed files that are only tried again.
+    private var tryAgainCount: Int { max(0, model.problemCount(for: destination.id) - needsLookCount) }
 
     private var isAttention: Bool {
         if case .needsAttention = model.displayStatus(for: destination) { return true }
@@ -217,7 +228,8 @@ struct DestinationRow: View {
         switch model.displayStatus(for: destination) {
         case .caughtUp: return .green
         case .copying, .checking: return .accentColor
-        case .needsAttention, .copiedAllBut, .pausedLowDisk: return .orange
+        case .needsAttention, .pausedLowDisk: return .orange
+        case .copiedAllBut: return needsLookCount > 0 ? .orange : .secondary
         default: return .secondary
         }
     }

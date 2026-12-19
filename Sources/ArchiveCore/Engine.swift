@@ -933,10 +933,13 @@ public actor Engine {
         if let current = statuses[destination] { onPublish?(destination, current) }
         if let log, let current = statuses[destination], previous.map({ !Self.sameState($0, current) }) ?? true {
             let name = name(of: destination)
-            // "See Problems" only when there are some to see (they may all be dismissed).
-            var listed = true
-            if case .copiedAllBut = current { listed = ((try? ledger.problemCount(for: destination)) ?? 1) > 0 }
-            log("\(name): \(StatusWords.text(current, destination: name, now: now(), problemsListed: listed))")
+            // "See Problems" only when one needs a look; the rest are only tried again.
+            var needsLook = true
+            if case .copiedAllBut = current, let counts = try? ledger.needsLookCountsByScope(for: destination) {
+                let scopes = Set(sources.map(\.scope))
+                needsLook = counts.contains { scopes.contains($0.key) }
+            }
+            log("\(name): \(StatusWords.text(current, destination: name, now: now(), needsLook: needsLook))")
         }
     }
 
@@ -1097,9 +1100,12 @@ public actor Engine {
                     }
                 case .failed(let error):
                     skipped.insert(ItemKey(item))
-                    recordProblem(item, at: destination.id, Self.shortReason(error))
+                    var isFull = false
+                    if case WriteError.destinationFull = error { isFull = true }
+                    // Making room on the NAS is the user's to do.
+                    recordProblem(item, at: destination.id, Self.shortReason(error), needsUser: isFull)
                     failuresInARow += 1
-                    if case WriteError.destinationFull = error { fullInStreak = true }
+                    if isFull { fullInStreak = true }
                     // A full NAS still takes the tiny probe file, so the probe can't tell.
                     if fullInStreak, failuresInARow >= Self.failureLimit {
                         return .needsAttention("Copying to \(destination.name) keeps failing: \(Self.shortReason(error)). Is it full?")
@@ -1506,8 +1512,9 @@ public actor Engine {
 
     /// Best effort: a ledger that can't record a problem can't record a copy either, and
     /// the item stays pending.
-    private func recordProblem(_ item: SourceItem, at destination: DestinationID, _ reason: String) {
-        try? ledger.recordProblem(item, for: destination, reason: reason, at: now())
+    private func recordProblem(_ item: SourceItem, at destination: DestinationID, _ reason: String,
+                               needsUser: Bool = false) {
+        try? ledger.recordProblem(item, for: destination, reason: reason, needsUser: needsUser, at: now())
     }
 
     private static func cachingUnsupportedStatus(_ destination: Destination) -> ArchiveStatus {

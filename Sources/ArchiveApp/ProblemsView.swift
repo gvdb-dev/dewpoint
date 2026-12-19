@@ -2,7 +2,8 @@ import ArchiveCore
 import SwiftUI
 
 /// Every item that could not be copied to one destination, or whose copy failed a check,
-/// with why and when. Each stays until it is copied or dismissed.
+/// with why and when. Each stays until it is copied or dismissed. Those that need a look come
+/// first; the rest are only tried again.
 struct ProblemsView: View {
     let model: AppModel
 
@@ -13,11 +14,14 @@ struct ProblemsView: View {
                     if model.problems.isEmpty, !model.problemsLoading {
                         IconTile.destination(size: 38)
                     } else {
-                        IconTile("exclamationmark.triangle.fill", color: Palette.warning, size: 38)
+                        IconTile(anyNeedsLook ? "exclamationmark.triangle.fill" : "arrow.clockwise",
+                                 color: anyNeedsLook ? Palette.warning : Palette.destination, size: 38)
                     }
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("Problems at \(name)").font(.system(size: 15, weight: .semibold))
-                        Text("Grouped by what went wrong. Each group says what DewPoint does next and whether it's safe to dismiss.")
+                        Text(onlyTriedAgain ? "Files to try again at \(name)" : "Problems at \(name)").font(.system(size: 15, weight: .semibold))
+                        Text(onlyTriedAgain
+                             ? "DewPoint tries these again by itself. You don't need to do anything."
+                             : "Grouped by what went wrong. Each group says what DewPoint does next and whether it's safe to dismiss.")
                             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -61,29 +65,38 @@ struct ProblemsView: View {
         .task(id: model.problemsDestination) { await model.loadProblems() }
     }
 
+    private var anyNeedsLook: Bool { model.problems.contains(where: \.needsLook) }
+    private var onlyTriedAgain: Bool { !model.problems.isEmpty && !anyNeedsLook }
+
     private var destinationName: String? {
         model.settings.destinations.first { $0.id == model.problemsDestination }?.name
     }
 }
 
-/// Problems with the same reason, and whether their items are still in the source.
+/// Problems with the same reason, whether their items are still in the source, and whether
+/// they need a look.
 struct ProblemGroup: Identifiable {
     let reason: String
     let inSource: Bool
+    let needsLook: Bool
     let items: [ItemProblem]
-    var id: String { "\(inSource)#\(reason)" }
+    var id: String { "\(needsLook)#\(inSource)#\(reason)" }
 
-    /// Largest group first.
+    /// Those that need a look first, then the largest group.
     static func groups(_ problems: [ItemProblem]) -> [ProblemGroup] {
-        Dictionary(grouping: problems) { "\($0.inSource)#\($0.reason)" }.values
-            .map { ProblemGroup(reason: $0[0].reason, inSource: $0[0].inSource, items: $0) }
-            .sorted { $0.items.count != $1.items.count ? $0.items.count > $1.items.count : $0.reason < $1.reason }
+        Dictionary(grouping: problems) { "\($0.needsLook)#\($0.inSource)#\($0.reason)" }.values
+            .map { ProblemGroup(reason: $0[0].reason, inSource: $0[0].inSource, needsLook: $0[0].needsLook,
+                                items: $0) }
+            .sorted { $0.needsLook != $1.needsLook ? $0.needsLook : $0.items.count != $1.items.count ? $0.items.count > $1.items.count : $0.reason < $1.reason }
     }
 
     /// What DewPoint does about them, and what dismissing means.
     var whatNext: String {
         if reason.hasPrefix("Couldn't be read to check it") {
             return "These are on the NAS, but couldn't be read back to check them. DewPoint checks them again on the next run. Dismissing counts them as fine."
+        }
+        if !needsLook {
+            return "DewPoint tries these again on every run. If they keep failing for a day, it tells you."
         }
         if inSource {
             return "Still in your library, so DewPoint tries them again on every run; nothing is lost. Dismissing only hides them here, and any that fail again come back."

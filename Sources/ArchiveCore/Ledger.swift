@@ -110,6 +110,23 @@ public final class Ledger: @unchecked Sendable {
             try migrate()
             // Only an index, so no new schema version: a ledger with it still opens in 1.0.
             try exec("CREATE INDEX IF NOT EXISTS copies_problems ON copies(destination) WHERE last_error IS NOT NULL")
+            // How often each listed problem was tried, and since when. Cleared by triggers when
+            // the problem is (copied or dismissed), by an older DewPoint too. An extra table
+            // the older one doesn't look at, so no new schema version either.
+            try exec("""
+                CREATE TABLE IF NOT EXISTS tries(
+                    item_id TEXT NOT NULL, kind TEXT NOT NULL, destination TEXT NOT NULL,
+                    first_failed REAL NOT NULL, tries INTEGER NOT NULL, needs_user INTEGER NOT NULL,
+                    PRIMARY KEY(item_id, kind, destination));
+                CREATE TRIGGER IF NOT EXISTS tries_cleared AFTER UPDATE OF last_error ON copies
+                WHEN NEW.last_error IS NULL AND OLD.last_error IS NOT NULL
+                BEGIN DELETE FROM tries WHERE item_id = OLD.item_id AND kind = OLD.kind
+                    AND destination = OLD.destination; END;
+                CREATE TRIGGER IF NOT EXISTS tries_deleted AFTER DELETE ON copies
+                WHEN OLD.last_error IS NOT NULL
+                BEGIN DELETE FROM tries WHERE item_id = OLD.item_id AND kind = OLD.kind
+                    AND destination = OLD.destination; END;
+                """)
             // Counts, per destination, each change to what SHA256SUMS is made from (a copy's
             // hash or path), so an unchanged file is not built again (see `checksumInputs`).
             // Triggers, so a change made through any code is counted, an older DewPoint's
@@ -404,19 +421,48 @@ public final class Ledger: @unchecked Sendable {
     }
 
     /// Records why the item could not be copied to this destination. A copy already there
-    /// (of an older version) is kept as it is; the item stays pending.
+    /// (of an older version) is kept as it is; the item stays pending. `needsUser`: trying
+    /// again won't help until the user does something (see `needsLook`).
     public func recordProblem(_ item: SourceItem, for destination: DestinationID,
-                              reason: String, at date: Date) throws {
+                              reason: String, needsUser: Bool = false, at date: Date) throws {
         try queue.sync {
-            try run("""
-                INSERT INTO copies(item_id, kind, destination, fingerprint, path, sha256, copied_at, last_error, last_attempt)
-                VALUES(?, ?, ?, NULL, '', '', 0, ?, ?)
-                ON CONFLICT(item_id, kind, destination) DO UPDATE SET
-                    last_error = excluded.last_error, last_attempt = excluded.last_attempt
-                """, [.text(item.id), .text(item.kind.rawValue), .text(destination), .text(reason),
-                      .real(date.timeIntervalSince1970)])
+            try exec("BEGIN IMMEDIATE")
+            do {
+                let key: [Bind] = [.text(item.id), .text(item.kind.rawValue), .text(destination)]
+                try run("""
+                    INSERT INTO copies(item_id, kind, destination, fingerprint, path, sha256, copied_at, last_error, last_attempt)
+                    VALUES(?, ?, ?, NULL, '', '', 0, ?, ?)
+                    ON CONFLICT(item_id, kind, destination) DO UPDATE SET
+                        last_error = excluded.last_error, last_attempt = excluded.last_attempt
+                    """, key + [.text(reason), .real(date.timeIntervalSince1970)])
+                try run("""
+                    INSERT INTO tries(item_id, kind, destination, first_failed, tries, needs_user)
+                    VALUES(?, ?, ?, ?, 1, ?)
+                    ON CONFLICT(item_id, kind, destination) DO UPDATE SET
+                        tries = tries + 1, needs_user = excluded.needs_user
+                    """, key + [.real(date.timeIntervalSince1970), .int(needsUser ? 1 : 0)])
+                try exec("COMMIT")
+            } catch {
+                try? exec("ROLLBACK")
+                throw error
+            }
         }
     }
+
+    /// A failed item is tried again on every run, so it needs a look only once it has failed
+    /// this many times, over at least this long.
+    static let quietTries = 3
+    static let quietTime: TimeInterval = 86_400
+
+    /// Whether a problem (copies `c`, items `i`, tries `t`) is one to show the user as needing
+    /// a look: it isn't tried again (gone from its source), its copy is bad or can't be read,
+    /// only the user can fix it, or it has kept failing.
+    private static let needsLook = """
+        (i.removed_at IS NOT NULL OR COALESCE(c.audit_ok, 1) = 0 OR COALESCE(t.needs_user, 0) = 1
+         OR (COALESCE(t.tries, 0) >= \(quietTries) AND c.last_attempt - t.first_failed >= \(Int(quietTime))))
+        """
+    private static let joinTries =
+        "LEFT JOIN tries t ON t.item_id = c.item_id AND t.kind = c.kind AND t.destination = c.destination"
 
     /// Every item with a problem at this destination, latest first. Items gone from the
     /// source stay listed (what never got copied is what the user must see) until a copy
@@ -424,15 +470,17 @@ public final class Ledger: @unchecked Sendable {
     public func problems(for destination: DestinationID) throws -> [ItemProblem] {
         try queue.sync {
             try query("""
-                SELECT i.name, i.scope, c.last_error, c.last_attempt, c.item_id, c.kind, i.removed_at IS NULL
+                SELECT i.name, i.scope, c.last_error, c.last_attempt, c.item_id, c.kind, i.removed_at IS NULL,
+                    \(Self.needsLook)
                 FROM copies c JOIN items i ON c.item_id = i.id AND c.kind = i.kind
+                \(Self.joinTries)
                 WHERE c.destination = ? AND c.last_error IS NOT NULL
                 ORDER BY c.last_attempt DESC, i.name, i.id
                 """, [.text(destination)]) { row in
                 ItemProblem(name: row.text(0), scope: row.text(1), reason: row.text(2),
                             when: Date(timeIntervalSince1970: row.real(3)),
                             itemID: row.text(4), kind: ItemKind(rawValue: row.text(5)) ?? .photo,
-                            inSource: row.int(6) != 0)
+                            inSource: row.int(6) != 0, needsLook: row.int(7) != 0)
             }
         }
     }
@@ -457,7 +505,23 @@ public final class Ledger: @unchecked Sendable {
         }
     }
 
-    /// The user has seen the problem. It comes back if the item fails again.
+    /// Of those, the ones that need a look; the rest are only tried again. Scopes with none
+    /// are left out.
+    public func needsLookCountsByScope(for destination: DestinationID) throws -> [String: Int] {
+        try queue.sync {
+            let rows = try query("""
+                SELECT i.scope, COUNT(*)
+                FROM copies c JOIN items i ON c.item_id = i.id AND c.kind = i.kind
+                \(Self.joinTries)
+                WHERE c.destination = ? AND c.last_error IS NOT NULL AND \(Self.needsLook)
+                GROUP BY i.scope
+                """, [.text(destination)]) { (scope: $0.text(0), count: Int($0.int(1))) }
+            return Dictionary(uniqueKeysWithValues: rows.map { ($0.scope, $0.count) })
+        }
+    }
+
+    /// The user has seen the problem. It comes back if the item fails again, its tries
+    /// counted from the start.
     public func dismissProblem(_ problem: ItemProblem, for destination: DestinationID) throws {
         try queue.sync {
             try run("""

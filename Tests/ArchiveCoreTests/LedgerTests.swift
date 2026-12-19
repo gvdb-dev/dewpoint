@@ -271,9 +271,9 @@ import Testing
         try ledger.recordScan([a, b], scope: "photos", at: t0.addingTimeInterval(1))
         #expect(try ledger.problems(for: "A") == [
             ItemProblem(name: "b.jpg", scope: "photos", reason: "second", when: t0.addingTimeInterval(60),
-                        itemID: "b", kind: .photo),
+                        itemID: "b", kind: .photo, needsLook: false),
             ItemProblem(name: "a.jpg", scope: "photos", reason: "Gone from the source before it could be copied.",
-                        when: t0, itemID: "a", kind: .photo),
+                        when: t0, itemID: "a", kind: .photo, needsLook: false),
             ItemProblem(name: "gone.jpg", scope: "photos", reason: "nope", when: t0, itemID: "gone", kind: .photo,
                         inSource: false),
         ])

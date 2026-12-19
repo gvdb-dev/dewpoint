@@ -622,6 +622,8 @@ private struct Rig {
         #expect(text.hasSuffix(". Is it full?"))
         let reason = text.dropFirst("Copying to Synology keeps failing: ".count).dropLast(". Is it full?".count)
         #expect(!reason.isEmpty && reason.count <= 80)
+        // A full NAS is the user's to fix, so each file says so at once.
+        #expect(try rig.ledger.problems(for: rig.destination.id).map(\.needsLook) == Array(repeating: true, count: 5))
 
         await rig.engine.setBeforeReadBack(nil)
         await rig.engine.runOnce(full: false)
@@ -645,6 +647,17 @@ private struct Rig {
         #expect(reasons.count == 5)
         #expect(reasons.allSatisfy { $0.hasPrefix("Couldn't read it from Photos: ") })
         #expect(await rig.status() == .copiedAllBut(failed: 5, lastCopy: t0))
+
+        // Tried again on each run, so nothing to look at until they have failed for a day.
+        func needLook() throws -> Int {
+            try rig.ledger.needsLookCountsByScope(for: rig.destination.id).values.reduce(0, +)
+        }
+        #expect(try needLook() == 0)
+        for hours in [12.0, 24] {
+            rig.clock.set(t0.addingTimeInterval(hours * 3_600))
+            await rig.engine.runOnce(full: false)
+            #expect(try needLook() == (hours < 24 ? 0 : 5))
+        }
     }
 
     @Test func timedOutCopiesNeedAttention() async throws {

@@ -41,6 +41,7 @@ final class AppModel {
     /// Problems at each destination from sources still copied: the menu bar icon counts
     /// only these, and the Problems window lists only these.
     private(set) var activeProblemCounts: [DestinationID: Int] = [:]
+    private var needsLookCounts: [DestinationID: Int] = [:]
     private(set) var phase: RunPhase = .idle
     var isRunning: Bool { phase != .idle }
     /// "Check everything" was asked for during a run; it starts when the run ends.
@@ -193,16 +194,21 @@ final class AppModel {
         guard let status = displayStatus(for: destination) else { return "Not checked yet" }
         return StatusWords.text(status, destination: destination.name,
                                 lastSeen: settings.lastSeen[destination.id], now: now,
-                                problemsListed: problemCount(for: destination.id) > 0)
+                                needsLook: needsLookCount(for: destination.id) > 0)
     }
 
     func lastCheckedText(for destination: Destination, now: Date = .now) -> String {
         StatusWords.lastChecked(settings.lastChecked[destination.id], now: now)
     }
 
-    /// Problems at a destination from sources still copied, as the header counts them.
+    /// Problems at a destination from sources still copied, as the Problems window lists them.
     func problemCount(for destination: DestinationID) -> Int {
         activeProblemCounts[destination] ?? 0
+    }
+
+    /// Those that need a look, as the header counts them; the rest are only tried again.
+    func needsLookCount(for destination: DestinationID) -> Int {
+        needsLookCounts[destination] ?? 0
     }
 
     /// Where the header's Needs a look leads (see `DisplayRules.attentionFix`); nil when it
@@ -210,7 +216,7 @@ final class AppModel {
     var attentionFix: AttentionFix? {
         guard overallState == .needsAttention, startupError == nil else { return nil }
         return DisplayRules.attentionFix(activeDestinations.map {
-            (id: $0.id, name: $0.name, status: displayStatus(for: $0), problems: problemCount(for: $0.id))
+            (id: $0.id, name: $0.name, status: displayStatus(for: $0), problems: needsLookCount(for: $0.id))
         }, scopes: settings.activeScopes(isPro: isPro))
     }
 
@@ -220,7 +226,7 @@ final class AppModel {
         guard settings.setupDone else { return .notSetUp }
         let active = activeDestinations
         let hasProblems = active.contains { d in
-            (activeProblemCounts[d.id] ?? 0) > 0 || reports[d.id]?.checksumsError != nil
+            needsLookCount(for: d.id) > 0 || reports[d.id]?.checksumsError != nil
         }
         return StatusWords.overall(active.map(displayStatus(for:)), hasProblems: hasProblems)
     }
@@ -232,6 +238,7 @@ final class AppModel {
         reports = demo.reports
         presence = demo.presence
         activeProblemCounts = demo.reports.mapValues(\.problemCount)
+        needsLookCounts = activeProblemCounts
         phase = .copying
         log.write("Demo mode: files in \(DemoMode.folder?.path ?? "")")
         if let folder = DemoShots.folder {
@@ -340,17 +347,26 @@ final class AppModel {
         await notifyAttention()
     }
 
-    /// Counts the problems that weigh on the menu bar icon: those from sources still copied.
+    /// Counts the problems from sources still copied, and those of them that need a look
+    /// (which weigh on the menu bar icon).
     private func refreshActiveProblems() async {
         guard let ledger else { return }
         let scopes = Set(settings.activeScopes(isPro: isPro))
+        func total(_ byScope: [String: Int]) -> Int {
+            byScope.filter { scopes.contains($0.key) }.values.reduce(0, +)
+        }
         var counts: [DestinationID: Int] = [:]
+        var needLook: [DestinationID: Int] = [:]
         for destination in activeDestinations {
             let id = destination.id
-            let byScope = await Task.detached { (try? ledger.problemCountsByScope(for: id)) ?? [:] }.value
-            counts[id] = byScope.filter { scopes.contains($0.key) }.values.reduce(0, +)
+            let (all, look) = await Task.detached {
+                ((try? ledger.problemCountsByScope(for: id)) ?? [:], (try? ledger.needsLookCountsByScope(for: id)) ?? [:])
+            }.value
+            counts[id] = total(all)
+            needLook[id] = total(look)
         }
         activeProblemCounts = counts
+        needsLookCounts = needLook
     }
 
     /// A run finds out whether each destination is there sooner than the minute's check

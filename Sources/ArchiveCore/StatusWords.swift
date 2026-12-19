@@ -19,17 +19,17 @@ public enum StatusWords {
 
     /// One destination's status. `lastSeen` is when the app last saw the destination, which
     /// it remembers across launches; the later of it and the status's own date is shown.
-    /// `problemsListed` false when the destination has no problems to show (all dismissed):
-    /// "See Problems" would point at an empty list.
+    /// `needsLook` false when none of the destination's problems needs a look: what failed is
+    /// only tried again.
     public static func text(_ status: ArchiveStatus, destination: String, lastSeen: Date? = nil, now: Date,
-                            problemsListed: Bool = true) -> String {
+                            needsLook: Bool = true) -> String {
         switch status {
         case .caughtUp:
             return caughtUp
         case let .copiedAllBut(failed, _):
             // Only items still in a source are pending, so a dismissed one is tried again.
             return "Copied all but \(ScopeCount.grouped(failed))."
-                + (problemsListed ? " See Problems." : " They're tried again on the next run.")
+                + (needsLook ? " See Problems." : failed == 1 ? " It'll be tried again." : " They'll be tried again.")
         case .checking:
             return checking
         case let .copying(remaining, eta, soFar):
@@ -90,6 +90,11 @@ public enum StatusWords {
         count == 1 ? "1 problem" : "\(ScopeCount.grouped(count)) problems"
     }
 
+    /// Files that failed and are only tried again: nothing for the user to do.
+    public static func toTryAgain(_ count: Int) -> String {
+        count == 1 ? "1 file to try again" : "\(ScopeCount.grouped(count)) files to try again"
+    }
+
     public static func auditDue(_ count: Int) -> String {
         count == 1 ? "1 copy due a re-check" : "\(ScopeCount.grouped(count)) copies due a re-check"
     }
@@ -129,8 +134,9 @@ public enum StatusWords {
         return "Last checked \(ago(date, now: now))"
     }
 
-    /// Attention first (also for any listed problem), then copying or checking; caught up only when
-    /// every destination that is there is caught up and the rest are away.
+    /// Attention first (also for any problem that needs a look: `hasProblems`), then copying or
+    /// checking; caught up only when every destination that is there is caught up and the rest
+    /// are away. With only files to try again left, it waits.
     public static func overall(_ statuses: [ArchiveStatus?], hasProblems: Bool) -> OverallState {
         if statuses.isEmpty { return .notSetUp }
         if hasProblems { return .needsAttention }
@@ -139,11 +145,11 @@ public enum StatusWords {
         var anyCopying = false
         for status in statuses {
             switch status {
-            case .needsAttention, .copiedAllBut: return .needsAttention
+            case .needsAttention: return .needsAttention
             case .copying, .checking: anyCopying = true; allCaughtUpOrAway = false
             case .caughtUp: anyCaughtUp = true
             case .waiting: break
-            case .pausedLowDisk, nil: allCaughtUpOrAway = false
+            case .copiedAllBut, .pausedLowDisk, nil: allCaughtUpOrAway = false
             }
         }
         if anyCopying { return .copying }

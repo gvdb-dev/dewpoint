@@ -161,11 +161,7 @@ public struct SafeWriter: Sendable {
                     throw WriteError.sizeMismatch(expected: expectedSize, got: written.size)
                 }
                 let hook = beforeReadBack
-                readBack = try await Self.offThread(limit: limit) { progressed in
-                    try hook?(temp)
-                    let (hash, size) = try self.uncachedSHA256(of: temp, progressed: progressed)
-                    return FileHash(hash: hash, size: size)
-                }
+                readBack = try await self.readBack(temp, first: hook)
             } catch let given as GivenUp {
                 sink = nil
                 leftBehind = true
@@ -180,8 +176,14 @@ public struct SafeWriter: Sendable {
                 return WriteResult(relativePath: relativePath, size: written.size, sha256: written.hash,
                                    versionedPrevious: nil)
             }
-            return try place(temp: temp, at: target, relativePath: relativePath,
-                             size: written.size, hash: written.hash)
+            do {
+                return try await place(temp: temp, at: target, relativePath: relativePath,
+                                       size: written.size, hash: written.hash)
+            } catch let given as GivenUp {
+                sink = nil
+                leftBehind = true
+                throw given.error
+            }
         } catch {
             if leftBehind {
                 // The destination isn't answering, so nothing more is asked of it on this
@@ -199,6 +201,26 @@ public struct SafeWriter: Sendable {
     private struct FileHash: Sendable {
         let hash: String
         let size: Int64
+    }
+
+    /// `uncachedSHA256` on a thread of its own, throwing `GivenUp` once a read has gone
+    /// `stallLimits.write` without an answer, or when cancelled. `first` runs before it.
+    private func readBack(_ url: URL, first: (@Sendable (URL) throws -> Void)? = nil) async throws -> FileHash {
+        try await Self.offThread(limit: stallLimits.write) { progressed in
+            try first?(url)
+            let (hash, size) = try self.uncachedSHA256(of: url, progressed: progressed)
+            return FileHash(hash: hash, size: size)
+        }
+    }
+
+    /// The hash of a file already at the destination, read with caching off. A destination
+    /// that stops answering part way is a timeout (a network loss), never an endless wait.
+    func hashOfExisting(_ url: URL) async throws -> String {
+        do {
+            return try await readBack(url).hash
+        } catch let given as GivenUp {
+            throw given.error
+        }
     }
 
     /// Runs `body` on a thread of its own, so a call that hangs on a destination that stopped
@@ -394,7 +416,7 @@ public struct SafeWriter: Sendable {
                 if let previous, previous.sha256 == hash, previous.size == size, onDisk == size { return unchanged }
                 // Read only when the size says the file could be `data` or the app's last file.
                 if onDisk == size || onDisk == previous?.size {
-                    let diskHash = try uncachedSHA256(of: target).hash
+                    let diskHash = try await hashOfExisting(target)
                     if diskHash == hash { return unchanged }
                     keepPrevious = diskHash != previous?.sha256
                 }
@@ -441,14 +463,14 @@ public struct SafeWriter: Sendable {
     // MARK: - Placing
 
     private func place(temp: URL, at target: URL, relativePath: String,
-                       size: Int64, hash: String) throws -> WriteResult {
+                       size: Int64, hash: String) async throws -> WriteResult {
         let fm = FileManager.default
         // Only if nothing is there, also one that appeared a moment ago.
         if try Self.moveExclusive(temp, to: target) {
             return WriteResult(relativePath: relativePath, size: size, sha256: hash, versionedPrevious: nil)
         }
 
-        if try uncachedSHA256(of: target).hash == hash {
+        if try await readBack(target).hash == hash {
             try fm.removeItem(at: temp)
             return WriteResult(relativePath: relativePath, size: size, sha256: hash, versionedPrevious: nil)
         }
@@ -512,7 +534,8 @@ public struct SafeWriter: Sendable {
     /// out. File system errors become `.io`; anything else (such as a `SourceReadError`) is
     /// passed through.
     private func failure(_ error: Error) -> Error {
-        if !rootExists() || Self.isNetworkLoss(error) { return WriteError.destinationGone }
+        // The error first: looking for the root of a destination that isn't answering can hang.
+        if Self.isNetworkLoss(error) || !rootExists() { return WriteError.destinationGone }
         if error is WriteError || error is CancellationError || error is SourceReadError { return error }
         guard error is POSIXError || error is CocoaError else { return error }
         if Self.isDiskFull(error) { return WriteError.destinationFull(error.localizedDescription) }

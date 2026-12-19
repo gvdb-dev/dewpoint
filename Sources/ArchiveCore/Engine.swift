@@ -363,7 +363,9 @@ public actor Engine {
                 // Photos, and also iCloud Drive and folders: an iCloud Drive still syncing on a
                 // new Mac, or a folder briefly empty, lists nothing, and marking every file
                 // removed would drop the counts to nothing and leave a missing copy unqueued.
-                liveBefore = try? ledger.liveItemCount(scope: source.scope)
+                // Without that count an empty scan couldn't be told from a real one, so the
+                // scan fails (and is tried again next run) rather than marking files removed.
+                liveBefore = try ledger.liveItemCount(scope: source.scope)
                 log?("\(name): full scan started")
                 try await source.scan(into: recorder)
             }
@@ -636,8 +638,9 @@ public actor Engine {
             // copy it found is pending again, so what was published no longer holds.
             log?("Checking copies at \(destination.name) stopped: \(Self.shortReason(error))")
             var failedBefore = 0
-            if case .copiedAllBut(let failed, _) = caughtUp { failedBefore = failed }
-            let unreadable = (try? ledger.unreadableCount(for: destination.id)) ?? 0
+            // What is shown now: a problem may have been dismissed since `caughtUp`.
+            if case .copiedAllBut(let failed, _)? = ownStatuses[destination.id] { failedBefore = failed }
+            let unreadable = (try? unreadableCount(for: destination.id)) ?? 0
             // A copy it couldn't read isn't caught up either.
             if checksumsErrors[destination.id] == nil, let stats = try? ledger.stats(for: destination.id),
                stats.pending + unreadable > failedBefore {
@@ -660,13 +663,14 @@ public actor Engine {
                 publish(status, for: destination.id)
             }
         } else if !halted, checksumsErrors[destination.id] == nil, let stats = try? ledger.stats(for: destination.id),
-                  let count = try? ledger.unreadableCount(for: destination.id) {
+                  let count = try? unreadableCount(for: destination.id) {
             // What was published came before the audit: a copy it couldn't read (or could
             // again) changes it.
             let lastCopy = (try? ledger.lastCopy(for: destination.id)) ?? nil
             let after: ArchiveStatus = stats.pending + count == 0
                 ? .caughtUp(lastCopy: lastCopy) : .copiedAllBut(failed: stats.pending + count, lastCopy: lastCopy)
-            if after != caughtUp { publish(after, for: destination.id) }
+            // Compared with what is shown now: a problem may have been dismissed since `caughtUp`.
+            if after != ownStatuses[destination.id] { publish(after, for: destination.id) }
         }
     }
 
@@ -849,18 +853,23 @@ public actor Engine {
         return (counts, due, problems)
     }
 
-    /// After problems are dismissed, with no run or scan going: a destination left at "Copied
-    /// all but N" is counted again. A copy that couldn't be read back counts as good once its
+    /// Copies that couldn't be read back, of the sources copied now (see `Ledger.unreadableCount`).
+    private func unreadableCount(for destination: DestinationID) throws -> Int {
+        try ledger.unreadableCount(for: destination, scopes: Set(sources.map(\.scope)))
+    }
+
+    /// After problems are dismissed: a destination left at "Copied all but N" is counted
+    /// again, also while the run goes on to another destination (which can take days) or
+    /// checks copies. A copy that couldn't be read back counts as good once its
     /// problem is dismissed (see `Ledger.unreadableCount`), so N goes down by each one
     /// dismissed, and with nothing left (and nothing new to copy) it is caught up, as the next
     /// run would say. An item that failed to copy is still pending, so it stays counted; items
     /// a later scan found never failed, so they don't change N.
     public func recountFinished() {
-        guard !running, scanningSources.isEmpty else { return }
         for destination in destinations {
             guard case let .copiedAllBut(failed, lastCopy) = ownStatuses[destination.id],
                   let before = unreadableWhenFinished[destination.id],
-                  let unreadable = try? ledger.unreadableCount(for: destination.id),
+                  let unreadable = try? unreadableCount(for: destination.id),
                   unreadable < before else { continue }
             let left = failed - (before - unreadable)
             if left > 0 {
@@ -882,9 +891,14 @@ public actor Engine {
 
     /// Every status goes through here, so a source that needs attention stays visible.
     private func publish(_ status: ArchiveStatus, for destination: DestinationID) {
+        let own = ownStatuses[destination]
         ownStatuses[destination] = status
         if case .copiedAllBut = status {
-            unreadableWhenFinished[destination] = try? ledger.unreadableCount(for: destination)
+            // The same status published again (as when a run ends) keeps its count, so a
+            // problem dismissed since it was counted still lowers N (see `recountFinished`).
+            if status != own || unreadableWhenFinished[destination] == nil {
+                unreadableWhenFinished[destination] = try? unreadableCount(for: destination)
+            }
         } else {
             unreadableWhenFinished[destination] = nil
         }
@@ -1102,7 +1116,7 @@ public actor Engine {
         if scanningSources.isEmpty, !Task.isCancelled, let stats = try? ledger.stats(for: destination.id) {
             let lastCopy = (try? ledger.lastCopy(for: destination.id)) ?? nil
             // A copy that couldn't be read back isn't known to be good, so it isn't caught up.
-            let unreadable = (try? ledger.unreadableCount(for: destination.id)) ?? 0
+            let unreadable = (try? unreadableCount(for: destination.id)) ?? 0
             if stats.pending == 0 {
                 return unreadable == 0 ? .caughtUp(lastCopy: lastCopy) : .copiedAllBut(failed: unreadable, lastCopy: lastCopy)
             }

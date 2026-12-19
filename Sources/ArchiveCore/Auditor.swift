@@ -86,11 +86,17 @@ public struct Auditor: Sendable {
                 var problem: String?
                 var outcome = true
                 do {
-                    outcome = try reader.uncachedSHA256(of: url).hash == candidate.sha256
+                    outcome = try await reader.hashOfExisting(url) == candidate.sha256
                     if !outcome { problem = Self.mismatchReason }
                 } catch WriteError.cachingUnsupported {
                     throw WriteError.cachingUnsupported
+                } catch let cancelled as CancellationError {
+                    // Given up on part way: no verdict on the copy, which stays due.
+                    throw cancelled
                 } catch {
+                    // Nothing more is asked of a destination that isn't answering: looking for
+                    // its root can hang too.
+                    if SafeWriter.isNetworkLoss(error) { throw WriteError.destinationGone }
                     switch Self.classify(error, rootExists: Self.rootExists(root)) {
                     case .destinationGone:
                         throw WriteError.destinationGone

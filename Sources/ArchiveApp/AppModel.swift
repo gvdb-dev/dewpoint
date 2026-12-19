@@ -386,10 +386,11 @@ final class AppModel {
             guard case .caughtUp = statuses[destination.id] else { continue }
             anyCaughtUp = true
             let id = destination.id
+            let scopes = Set(settings.activeScopes(isPro: isPro))
             let facts = await Task.detached { () -> (lastCopy: Date?, pending: Int)? in
                 guard let stats = try? ledger.stats(for: id) else { return nil }
                 // A copy that couldn't be read back is not safe yet, whatever the status says.
-                let unreadable = (try? ledger.unreadableCount(for: id)) ?? 0
+                let unreadable = (try? ledger.unreadableCount(for: id, scopes: scopes)) ?? 0
                 return (lastCopy: (try? ledger.lastCopy(for: id)) ?? nil, pending: stats.pending + unreadable)
             }.value
             guard let facts else { continue }

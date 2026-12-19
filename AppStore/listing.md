@@ -73,6 +73,15 @@ DewPoint is free for your Photos and iCloud Drive to one destination. DewPoint P
 PRIVATE
 No account, no tracking, no ads. Nothing leaves your Mac except to the folders you choose. The code of the free app is open on GitHub.
 
+## What's New (1.0.2) [4000]
+
+DewPoint now bothers you only when there is something to look at.
+
+• A file that fails is tried again by itself, so it no longer turns DewPoint orange. You see "3 files to try again" in grey, with nothing to do or dismiss.
+• DewPoint says "Needs a look" once a file has kept failing for a day, or at once when the NAS is full, a copy there is missing or damaged, or a file left your library before it was copied.
+• The Problems window says why each group needs a look, and what to do about it.
+• Deleting a photo, or undoing an edit, no longer leaves a problem behind when a good copy is already on the NAS.
+
 ## What's New (1.0.1) [4000]
 
 This update makes copying faster, and DewPoint clearer and more careful about what is safe.

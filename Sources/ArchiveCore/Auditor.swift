@@ -60,8 +60,9 @@ public struct Auditor: Sendable {
 
     /// As `run`, reading through `reader` (the engine's writer, so tests can change how it
     /// turns caching off).
-    /// `stillAnswers` is asked when a read timed out: if the destination does answer, it is
-    /// that one file that can't be read, so it is listed and the rest are checked.
+    /// `stillAnswers` is asked when a read timed out: if the destination does answer, the file
+    /// is read once more, and if that times out too it is listed and the rest are checked.
+    /// After `timeoutLimit` such files in a row the check ends; the rest stay due.
     func run(destination: DestinationID, root: URL, reader: SafeWriter, timeLimit: TimeInterval = .infinity,
              stillAnswers: @escaping @Sendable () async -> Bool = { false },
              shouldStop: @escaping @Sendable () async -> Bool = { false })
@@ -76,6 +77,7 @@ public struct Auditor: Sendable {
         // Files tried in this pass. Unreadable ones stay due (sorted last), so a fetch that
         // brings back only these means every other due file has been seen.
         var attempted: Set<String> = []
+        var timeoutsInARow = 0
         fetching: while true {
             let batch = try ledger.auditDue(for: destination, before: cutoff, limit: fetchSize)
                 .filter { !attempted.contains($0.relativePath) }
@@ -89,19 +91,19 @@ public struct Auditor: Sendable {
                 var problem: String?
                 var outcome = true
                 do {
-                    outcome = try await reader.hashOfExisting(url) == candidate.sha256
+                    outcome = try await hash(url, reader, stillAnswers) == candidate.sha256
                     if !outcome { problem = Self.mismatchReason }
                 } catch WriteError.cachingUnsupported {
                     throw WriteError.cachingUnsupported
                 } catch let cancelled as CancellationError {
                     // Given up on part way: no verdict on the copy, which stays due.
                     throw cancelled
-                } catch {
+                } catch WriteError.destinationGone {
                     // Nothing more is asked of a destination that isn't answering: looking for
                     // its root can hang too.
-                    let timedOut = SafeWriter.isNetworkLoss(error)
-                    if timedOut, await !stillAnswers() { throw WriteError.destinationGone }
-                    switch timedOut ? .unreadable : Self.classify(error, rootExists: Self.rootExists(root)) {
+                    throw WriteError.destinationGone
+                } catch {
+                    switch Self.classify(error, rootExists: Self.rootExists(root)) {
                     case .destinationGone:
                         throw WriteError.destinationGone
                     case .missing:
@@ -115,9 +117,12 @@ public struct Auditor: Sendable {
                         try ledger.markUnreadable(relativePath: candidate.relativePath, for: destination,
                                                   reason: Self.unreadableReason(error), at: now())
                         unreadable.append(candidate.relativePath)
+                        timeoutsInARow = error is TimedOut ? timeoutsInARow + 1 : 0
+                        if timeoutsInARow >= Self.timeoutLimit { break fetching }
                         continue
                     }
                 }
+                timeoutsInARow = 0
                 // The share can drop between the read and now; do not record a verdict then.
                 guard Self.rootExists(root) else { throw WriteError.destinationGone }
                 try ledger.markAudited(relativePath: candidate.relativePath, for: destination, ok: outcome,
@@ -128,6 +133,29 @@ public struct Auditor: Sendable {
             }
         }
         return (checked, bad, unreadable)
+    }
+
+    /// Files in a row that time out, at a destination that answers, before the check ends.
+    private static let timeoutLimit = 3
+
+    /// A file that timed out twice at a destination that answers.
+    private struct TimedOut: LocalizedError {
+        var errorDescription: String? { "The NAS didn't answer in time for this file." }
+    }
+
+    /// The hash of the copy at `url`. A read that times out is tried once more if the
+    /// destination answers (it may have restarted, or the Mac slept); otherwise throws
+    /// `WriteError.destinationGone`.
+    private func hash(_ url: URL, _ reader: SafeWriter, _ stillAnswers: @Sendable () async -> Bool) async throws -> String {
+        for _ in 0..<2 {
+            do {
+                return try await reader.hashOfExisting(url)
+            } catch where SafeWriter.isNetworkLoss(error) {
+                guard await stillAnswers() else { throw WriteError.destinationGone }
+                try Task.checkCancellation()
+            }
+        }
+        throw TimedOut()
     }
 
     /// "Couldn't be read to check it: <reason>", kept short.

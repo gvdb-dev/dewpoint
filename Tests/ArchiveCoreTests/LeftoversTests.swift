@@ -315,38 +315,73 @@ private let quick = StallLimits(quiet: .seconds(60), perMBBeforeFirstByte: .zero
         #expect(try ledger.stats(for: "A").pending == 0)
     }
 
-    /// One copy never answers but the NAS does: it is listed, and the rest are still checked,
-    /// rather than every run's check ending at it without a word.
-    @Test func oneStuckCopyDoesNotEndTheCheck() async throws {
+    /// Photos `ids` copied, and a month on the check of them with `onRead` before each read,
+    /// given how many files the check has begun.
+    private func monthlyCheck(_ ids: [String], onRead: @escaping @Sendable (Int) -> Void,
+                              _ body: (Engine, Ledger, Locked<Int>) async throws -> Void) async throws {
         let root = try makeFolder()
         defer { try? FileManager.default.removeItem(at: root) }
-        let source = FakeSource(items: [item("a"), item("b")])
         let ledger = try Ledger(url: URL(fileURLWithPath: ":memory:"))
         let clock = Locked(t0)
-        let engine = Engine(ledger: ledger, sources: [source],
+        let engine = Engine(ledger: ledger, sources: [FakeSource(items: ids.map { item($0) })],
                             destinations: [Destination(id: "A", name: "A", bookmark: Data())],
                             resolver: FakeResolver(.success(root)), disk: FakeDisk(100_000_000_000),
                             now: { clock.get() })
         await engine.scanAndRun(full: false)
         #expect(await engine.statuses["A"] == .caughtUp(lastCopy: t0))
         clock.set(t0.addingTimeInterval(31 * day))
-        let release = Locked(false), checks = Locked(0), reads = Locked(0)
-        defer { release.set(true) }
+        let checks = Locked(0)
         await engine.setStallLimits(quick)
         await engine.setBeforeAuditCheck { checks.update { $0 += 1 } }
-        // Only the first copy checked hangs.
-        await engine.setDuringEachRead {
-            guard checks.get() > 0 else { return }
-            if reads.update({ n -> Int in n += 1; return n }) == 1 { hang(until: release) }
+        await engine.setDuringEachRead { if checks.get() > 0 { onRead(checks.get()) } }
+        await engine.scanAndRun(full: false)
+        try await body(engine, ledger, checks)
+    }
+
+    /// One copy never answers but the NAS does: it is listed, and the rest are still checked,
+    /// rather than every run's check ending at it without a word.
+    @Test func oneStuckCopyDoesNotEndTheCheck() async throws {
+        let release = Locked(false)
+        defer { release.set(true) }
+        try await monthlyCheck(["a", "b"], onRead: { if $0 == 1 { hang(until: release) } }) { engine, ledger, checks in
+            #expect(checks.get() == 2)
+            let reasons = try ledger.problems(for: "A").map(\.reason)
+            #expect(reasons == ["Couldn't be read to check it: The NAS didn't answer in time for this file."])
+            #expect(await engine.statuses["A"] == .copiedAllBut(failed: 1, lastCopy: t0))
+            // It reads fine at the next check: no longer listed.
+            await engine.scanAndRun(full: false)
+            let problems = try ledger.problems(for: "A")
+            #expect(problems.isEmpty)
+            #expect(await engine.statuses["A"] == .caughtUp(lastCopy: t0))
         }
-        await engine.scanAndRun(full: false)
-        #expect(checks.get() == 2)
-        #expect(try ledger.problems(for: "A").count == 1)
-        #expect(await engine.statuses["A"] == .copiedAllBut(failed: 1, lastCopy: t0))
-        // It reads fine at the next check: no longer listed.
-        await engine.scanAndRun(full: false)
-        #expect(try ledger.problems(for: "A").isEmpty)
-        #expect(await engine.statuses["A"] == .caughtUp(lastCopy: t0))
+    }
+
+    /// A read that stalls once (the NAS restarted, or the Mac slept) and is fine when tried
+    /// again says nothing about the copy.
+    @Test func aBriefStallListsNothing() async throws {
+        let release = Locked(false), reads = Locked(0)
+        defer { release.set(true) }
+        try await monthlyCheck(["a", "b"], onRead: { _ in
+            if reads.update({ n -> Int in n += 1; return n }) == 1 { hang(until: release) }
+        }) { engine, ledger, checks in
+            #expect(checks.get() == 2)
+            let problems = try ledger.problems(for: "A")
+            #expect(problems.isEmpty)
+            #expect(await engine.statuses["A"] == .caughtUp(lastCopy: t0))
+        }
+    }
+
+    /// The NAS takes the probe but no copy can be read: the check ends after a few, rather
+    /// than listing the whole library.
+    @Test func aCheckWhereNothingAnswersEndsEarly() async throws {
+        let release = Locked(false)
+        defer { release.set(true) }
+        try await monthlyCheck(["a", "b", "c", "d", "e"], onRead: { _ in hang(until: release) }) { engine, ledger, checks in
+            #expect(checks.get() == 3)
+            let problems = try ledger.problems(for: "A")
+            #expect(problems.count == 3)
+            #expect(await engine.statuses["A"] == .copiedAllBut(failed: 3, lastCopy: t0))
+        }
     }
 
     /// A read-back that fails with the network's own timeout, not given up on here.

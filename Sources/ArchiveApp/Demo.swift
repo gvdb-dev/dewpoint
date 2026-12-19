@@ -105,7 +105,7 @@ struct DemoState {
         problems = [Self.synology: [
             ItemProblem(name: "Garden plan.pdf", scope: "drive",
                         reason: "Didn't match its checksum when checked. Copying it again.",
-                        when: now - 29 * 60, itemID: "demo-garden-plan", kind: .driveFile),
+                        when: now - 29 * 60, itemID: "demo-garden-plan", kind: .driveFile, attention: .badCopy),
             // Worded by the engine itself, from the errors Photos and the file system give.
             ItemProblem(name: "IMG_2041.HEIC", scope: "photos",
                         reason: Engine.sourceReadReason(scope: "photos",

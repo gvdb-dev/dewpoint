@@ -78,14 +78,15 @@ struct ProblemsView: View {
 struct ProblemGroup: Identifiable {
     let reason: String
     let inSource: Bool
-    let needsLook: Bool
+    let attention: ItemProblem.Attention
+    var needsLook: Bool { attention != .none }
     let items: [ItemProblem]
-    var id: String { "\(needsLook)#\(inSource)#\(reason)" }
+    var id: String { "\(attention)#\(inSource)#\(reason)" }
 
     /// Those that need a look first, then the largest group.
     static func groups(_ problems: [ItemProblem]) -> [ProblemGroup] {
-        Dictionary(grouping: problems) { "\($0.needsLook)#\($0.inSource)#\($0.reason)" }.values
-            .map { ProblemGroup(reason: $0[0].reason, inSource: $0[0].inSource, needsLook: $0[0].needsLook,
+        Dictionary(grouping: problems) { "\($0.attention)#\($0.inSource)#\($0.reason)" }.values
+            .map { ProblemGroup(reason: $0[0].reason, inSource: $0[0].inSource, attention: $0[0].attention,
                                 items: $0) }
             .sorted { $0.needsLook != $1.needsLook ? $0.needsLook : $0.items.count != $1.items.count ? $0.items.count > $1.items.count : $0.reason < $1.reason }
     }
@@ -95,16 +96,23 @@ struct ProblemGroup: Identifiable {
         if reason.hasPrefix("Couldn't be read to check it") {
             return "These are on the NAS, but couldn't be read back to check them. DewPoint checks them again on the next run. Dismissing counts them as fine."
         }
-        if !needsLook {
+        switch attention {
+        case .none:
             return "DewPoint tries these again on every run. If they keep failing for a day, it tells you."
+        case .needsUser:
+            return "The NAS is out of room. Free some space there, and DewPoint copies these on the next run."
+        case .keepsFailing:
+            return "These have kept failing for a day or more. DewPoint still tries them on every run, but check that they open on this Mac. Dismissing hides them until they've failed for another day."
+        case .badCopy where !inSource:
+            return "The copy on the NAS is missing or damaged, and the original is no longer in your library, so DewPoint can't copy these again."
+        case .badCopy:
+            return "The copy on the NAS is missing or damaged, so DewPoint copies these again on the next run. Dismissing only hides them here."
+        case .gone:
+            return "No longer in your library and not on the NAS, so DewPoint won't try again. Dismiss them once you're sure you don't need them."
         }
-        if inSource {
-            return "Still in your library, so DewPoint tries them again on every run; nothing is lost. Dismissing only hides them here, and any that fail again come back."
-        }
-        return "No longer in your library and not on the NAS, so DewPoint won't try again. Dismiss them once you're sure you don't need them."
     }
 
-    var safeToDismiss: Bool { inSource }
+    var symbol: String { attention == .none ? "arrow.clockwise" : "exclamationmark.triangle.fill" }
 
     /// "7,692 photos" style count, by the source of the first item.
     var countText: String {
@@ -124,8 +132,7 @@ private struct ProblemGroupCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 11) {
-                IconTile(group.safeToDismiss ? "arrow.clockwise" : "exclamationmark.triangle.fill",
-                         color: group.safeToDismiss ? Palette.destination : Palette.warning, size: 30)
+                IconTile(group.symbol, color: group.needsLook ? Palette.warning : Palette.destination, size: 30)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(group.countText).font(.system(size: 13, weight: .semibold))
                     Text(group.reason).font(.system(size: 12.5))

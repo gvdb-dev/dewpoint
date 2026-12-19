@@ -188,6 +188,15 @@ public final class Ledger: @unchecked Sendable {
     /// that reappears stops being removed. Other sources' items are untouched.
     /// Items are keyed by id and kind, so ids must be unique across sources of the same kind.
     public func recordScan(_ items: [SourceItem], scope: String, at date: Date) throws {
+        try recordScan(items, scope: scope, isOff: false, at: date)
+    }
+
+    /// A source not copied from now: its items count as removed, but not as gone from it.
+    public func markSourceOff(scope: String, at date: Date) throws {
+        try recordScan([], scope: scope, isOff: true, at: date)
+    }
+
+    private func recordScan(_ items: [SourceItem], scope: String, isOff: Bool, at date: Date) throws {
         try queue.sync {
             try exec("BEGIN IMMEDIATE")
             do {
@@ -199,6 +208,8 @@ public final class Ledger: @unchecked Sendable {
                 // What is known now didn't come from the change feed, so the next scan of
                 // this scope must be a full one.
                 try forgetScanState(scope: scope)
+                try run(isOff ? "INSERT OR REPLACE INTO state(key, value) VALUES(?, 1)" : "DELETE FROM state WHERE key = ?",
+                        [.text("off:" + scope)])
                 try exec("COMMIT")
             } catch {
                 try? exec("ROLLBACK")
@@ -234,6 +245,8 @@ public final class Ledger: @unchecked Sendable {
         try queue.sync {
             try exec("BEGIN IMMEDIATE")
             do {
+                // A full scan has said which items are there.
+                if kinds == nil { try run("DELETE FROM state WHERE key = ?", [.text("off:" + scope)]) }
                 try exec("CREATE TEMP TABLE IF NOT EXISTS scan_seen(id TEXT NOT NULL PRIMARY KEY)")
                 try exec("DELETE FROM temp.scan_seen")
                 let insert = try prepare("INSERT OR IGNORE INTO temp.scan_seen(id) VALUES(?)", [])
@@ -422,7 +435,7 @@ public final class Ledger: @unchecked Sendable {
 
     /// Records why the item could not be copied to this destination. A copy already there
     /// (of an older version) is kept as it is; the item stays pending. `needsUser`: trying
-    /// again won't help until the user does something (see `needsLook`).
+    /// again won't help until the user does something (see `attention`).
     public func recordProblem(_ item: SourceItem, for destination: DestinationID,
                               reason: String, needsUser: Bool = false, at date: Date) throws {
         try queue.sync {
@@ -454,12 +467,24 @@ public final class Ledger: @unchecked Sendable {
     static let quietTries = 3
     static let quietTime: TimeInterval = 86_400
 
-    /// Whether a problem (copies `c`, items `i`, tries `t`) is one to show the user as needing
-    /// a look: it isn't tried again (gone from its source), its copy is bad or can't be read,
-    /// only the user can fix it, or it has kept failing.
-    private static let needsLook = """
-        (i.removed_at IS NOT NULL OR COALESCE(c.audit_ok, 1) = 0 OR COALESCE(t.needs_user, 0) = 1
-         OR (COALESCE(t.tries, 0) >= \(quietTries) AND c.last_attempt - t.first_failed >= \(Int(quietTime))))
+    /// Whether an item's recorded problem (copies `c`, items `i`) still is one. Not once the
+    /// version that failed no longer exists (the edit was undone, or the item is gone from its
+    /// source) and an earlier one is safe at the destination: there is nothing left to copy.
+    private static let isListed = """
+        (c.last_error IS NOT NULL AND (COALESCE(c.audit_ok, 1) = 0 OR c.sha256 = ''
+            OR (i.removed_at IS NULL AND c.fingerprint IS NOT i.fingerprint)))
+        """
+    /// Why a listed problem (with its tries `t`) needs a look: an `ItemProblem.Attention`, 0
+    /// if it is only tried again. A source that was off marked its items removed, so until
+    /// its next scan it isn't known which are really gone.
+    private static let attention = """
+        (CASE WHEN COALESCE(c.audit_ok, 1) = 0 THEN \(ItemProblem.Attention.badCopy.rawValue)
+            WHEN i.removed_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM state WHERE key = 'off:' || i.scope)
+                THEN \(ItemProblem.Attention.gone.rawValue)
+            WHEN t.needs_user = 1 THEN \(ItemProblem.Attention.needsUser.rawValue)
+            WHEN t.tries >= \(quietTries) AND c.last_attempt - t.first_failed >= \(Int(quietTime))
+                THEN \(ItemProblem.Attention.keepsFailing.rawValue)
+            ELSE \(ItemProblem.Attention.none.rawValue) END)
         """
     private static let joinTries =
         "LEFT JOIN tries t ON t.item_id = c.item_id AND t.kind = c.kind AND t.destination = c.destination"
@@ -471,24 +496,26 @@ public final class Ledger: @unchecked Sendable {
         try queue.sync {
             try query("""
                 SELECT i.name, i.scope, c.last_error, c.last_attempt, c.item_id, c.kind, i.removed_at IS NULL,
-                    \(Self.needsLook)
+                    \(Self.attention)
                 FROM copies c JOIN items i ON c.item_id = i.id AND c.kind = i.kind
                 \(Self.joinTries)
-                WHERE c.destination = ? AND c.last_error IS NOT NULL
+                WHERE c.destination = ? AND c.last_error IS NOT NULL AND \(Self.isListed)
                 ORDER BY c.last_attempt DESC, i.name, i.id
                 """, [.text(destination)]) { row in
                 ItemProblem(name: row.text(0), scope: row.text(1), reason: row.text(2),
                             when: Date(timeIntervalSince1970: row.real(3)),
                             itemID: row.text(4), kind: ItemKind(rawValue: row.text(5)) ?? .photo,
-                            inSource: row.int(6) != 0, needsLook: row.int(7) != 0)
+                            inSource: row.int(6) != 0, attention: ItemProblem.Attention(rawValue: Int(row.int(7))) ?? .none)
             }
         }
     }
 
     public func problemCount(for destination: DestinationID) throws -> Int {
         try queue.sync {
-            Int(try query("SELECT COUNT(*) FROM copies WHERE destination = ? AND last_error IS NOT NULL",
-                          [.text(destination)]) { $0.int(0) }.first ?? 0)
+            Int(try query("""
+                SELECT COUNT(*) FROM copies c JOIN items i ON c.item_id = i.id AND c.kind = i.kind
+                WHERE c.destination = ? AND c.last_error IS NOT NULL AND \(Self.isListed)
+                """, [.text(destination)]) { $0.int(0) }.first ?? 0)
         }
     }
 
@@ -498,7 +525,7 @@ public final class Ledger: @unchecked Sendable {
             let rows = try query("""
                 SELECT i.scope, COUNT(*)
                 FROM copies c JOIN items i ON c.item_id = i.id AND c.kind = i.kind
-                WHERE c.destination = ? AND c.last_error IS NOT NULL
+                WHERE c.destination = ? AND c.last_error IS NOT NULL AND \(Self.isListed)
                 GROUP BY i.scope
                 """, [.text(destination)]) { (scope: $0.text(0), count: Int($0.int(1))) }
             return Dictionary(uniqueKeysWithValues: rows.map { ($0.scope, $0.count) })
@@ -513,7 +540,8 @@ public final class Ledger: @unchecked Sendable {
                 SELECT i.scope, COUNT(*)
                 FROM copies c JOIN items i ON c.item_id = i.id AND c.kind = i.kind
                 \(Self.joinTries)
-                WHERE c.destination = ? AND c.last_error IS NOT NULL AND \(Self.needsLook)
+                WHERE c.destination = ? AND c.last_error IS NOT NULL AND \(Self.isListed)
+                  AND \(Self.attention) != \(ItemProblem.Attention.none.rawValue)
                 GROUP BY i.scope
                 """, [.text(destination)]) { (scope: $0.text(0), count: Int($0.int(1))) }
             return Dictionary(uniqueKeysWithValues: rows.map { ($0.scope, $0.count) })

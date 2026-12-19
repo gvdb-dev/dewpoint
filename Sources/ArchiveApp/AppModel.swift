@@ -587,7 +587,7 @@ final class AppModel {
         let failures = await Task.detached { () -> [String] in
             var failures: [String] = []
             for scope in inactive {
-                do { try ledger.recordScan([], scope: scope, at: Date()) } catch { failures.append("\(scope): \(error)") }
+                do { try ledger.markSourceOff(scope: scope, at: Date()) } catch { failures.append("\(scope): \(error)") }
             }
             return failures
         }.value

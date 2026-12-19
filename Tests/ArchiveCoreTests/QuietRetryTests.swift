@@ -111,6 +111,55 @@ private func copy(_ path: String) -> WriteResult {
         #expect(try needLook() == 2)
     }
 
+    /// Its earlier version is on the NAS, and the one that failed no longer exists.
+    @Test func aFailedEditOfACopiedItemGoneFromItsSourceIsNoProblem() throws {
+        try ledger.markCopied(item("a"), to: "A", result: copy("a.jpg"), at: t0)
+        try ledger.recordScan([item("a", fingerprint: "edited")], scope: "photos", at: t0)
+        try ledger.recordProblem(item("a", fingerprint: "edited"), for: "A", reason: "Couldn't read it.", at: t0)
+        #expect(try ledger.problemCount(for: "A") == 1)
+        try ledger.recordScan([], scope: "photos", at: t0.addingTimeInterval(hour))
+        #expect(try needLook() == 0)
+        #expect(try ledger.problemCount(for: "A") == 0)
+        #expect(try ledger.problemCountsByScope(for: "A").isEmpty)
+    }
+
+    /// The edit that failed was undone, so what is on the NAS is the current version.
+    @Test func aFailedEditThatWasUndoneIsNoProblem() throws {
+        try ledger.markCopied(item("a"), to: "A", result: copy("a.jpg"), at: t0)
+        try ledger.recordScan([item("a", fingerprint: "edited")], scope: "photos", at: t0)
+        try ledger.recordProblem(item("a", fingerprint: "edited"), for: "A", reason: "Couldn't read it.", at: t0)
+        try ledger.recordScan([item("a")], scope: "photos", at: t0.addingTimeInterval(hour))
+        #expect(try ledger.stats(for: "A").pending == 0)
+        #expect(try ledger.problems(for: "A").isEmpty)
+        #expect(try ledger.problemCount(for: "A") == 0)
+    }
+
+    /// Off and on again: its items aren't gone, only not scanned again yet.
+    @Test func aSourceTurnedOffAndOnKeepsItsFailuresQuiet() throws {
+        try fail(after: 0)
+        try ledger.markSourceOff(scope: "photos", at: t0)
+        #expect(try needLook() == 0)
+        // The next scan knows which are really gone.
+        try ledger.recordChunk([], scope: "photos", at: t0)
+        try ledger.finishScan(scope: "photos", seen: [], kinds: nil, at: t0.addingTimeInterval(hour))
+        #expect(try needLook() == 1)
+    }
+
+    @Test func eachProblemSaysWhyItNeedsALook() throws {
+        func why() throws -> ItemProblem.Attention? { try ledger.problems(for: "A").first?.attention }
+        try fail(after: 0)
+        #expect(try why() == ItemProblem.Attention.none)
+        try fail(after: 1, needsUser: true)
+        #expect(try why() == .needsUser)
+        try fail(after: 24)
+        #expect(try why() == .keepsFailing)
+        try ledger.recordScan([], scope: "photos", at: t0.addingTimeInterval(25 * hour))
+        #expect(try why() == .gone)
+        try ledger.markCopied(item("a"), to: "A", result: copy("a.jpg"), at: t0)
+        try ledger.markAudited(relativePath: "a.jpg", for: "A", ok: false, at: t0)
+        #expect(try why() == .badCopy)
+    }
+
     /// A problem listed by a DewPoint that didn't count tries: quiet, and counted from now on.
     @Test func problemsFromAnOlderLedgerAreQuiet() throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("quiet-\(UUID().uuidString).sqlite")

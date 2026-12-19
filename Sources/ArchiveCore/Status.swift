@@ -106,13 +106,27 @@ public struct ItemProblem: Equatable, Sendable {
     public var kind: ItemKind
     /// Still in its source (so tried again on the next run), or gone from it.
     public var inSource: Bool
-    /// Not just tried again by itself: it has kept failing, won't be tried again, its copy
-    /// is bad, or only the user can fix it.
-    public var needsLook: Bool
+    public var attention: Attention
+    /// Not just tried again by itself.
+    public var needsLook: Bool { attention != .none }
+
+    /// Why a problem needs a look. The numbers are only used within one query.
+    public enum Attention: Int, Equatable, Sendable {
+        /// It doesn't: the item is tried again by itself.
+        case none = 0
+        /// The copy at the destination is bad, missing or can't be read.
+        case badCopy = 1
+        /// Gone from its source and never copied, so it isn't tried again.
+        case gone = 2
+        /// Trying again won't help until the user does something: the destination is full.
+        case needsUser = 3
+        /// It has failed several times, over a day or more.
+        case keepsFailing = 4
+    }
 
     public init(name: String, scope: String, reason: String, when: Date, itemID: String, kind: ItemKind,
-                inSource: Bool = true, needsLook: Bool = true) {
-        self.needsLook = needsLook
+                inSource: Bool = true, attention: Attention = .keepsFailing) {
+        self.attention = attention
         self.inSource = inSource
         self.name = name
         self.scope = scope

@@ -261,7 +261,8 @@ private struct Boom: Error {}
             try await writer.write(relativePath: "a.txt", expectedSize: nil, produce: write("abc"))
         }
         #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("a.txt").path))
-        #expect(partials(in: root).isEmpty)
+        // Removed from another thread, as the destination may not be answering.
+        #expect(await eventually { partials(in: root).isEmpty })
     }
 
     @Test func cachingThatCantBeTurnedOffIsItsOwnError() async throws {

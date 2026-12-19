@@ -60,7 +60,10 @@ public struct Auditor: Sendable {
 
     /// As `run`, reading through `reader` (the engine's writer, so tests can change how it
     /// turns caching off).
+    /// `stillAnswers` is asked when a read timed out: if the destination does answer, it is
+    /// that one file that can't be read, so it is listed and the rest are checked.
     func run(destination: DestinationID, root: URL, reader: SafeWriter, timeLimit: TimeInterval = .infinity,
+             stillAnswers: @escaping @Sendable () async -> Bool = { false },
              shouldStop: @escaping @Sendable () async -> Bool = { false })
         async throws -> (checked: Int, bad: [String], unreadable: [String]) {
         guard Self.rootExists(root) else { throw WriteError.destinationGone }
@@ -96,8 +99,9 @@ public struct Auditor: Sendable {
                 } catch {
                     // Nothing more is asked of a destination that isn't answering: looking for
                     // its root can hang too.
-                    if SafeWriter.isNetworkLoss(error) { throw WriteError.destinationGone }
-                    switch Self.classify(error, rootExists: Self.rootExists(root)) {
+                    let timedOut = SafeWriter.isNetworkLoss(error)
+                    if timedOut, await !stillAnswers() { throw WriteError.destinationGone }
+                    switch timedOut ? .unreadable : Self.classify(error, rootExists: Self.rootExists(root)) {
                     case .destinationGone:
                         throw WriteError.destinationGone
                     case .missing:

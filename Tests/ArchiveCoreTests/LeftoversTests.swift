@@ -28,7 +28,7 @@ private func hang(until release: Locked<Bool>) {
     while !release.get(), ContinuousClock.now < end { usleep(10_000) }
 }
 
-private let quick = StallLimits(quiet: .milliseconds(200), perMBBeforeFirstByte: .zero, write: .milliseconds(200))
+private let quick = StallLimits(quiet: .seconds(60), perMBBeforeFirstByte: .zero, write: .milliseconds(200))
 
 /// "Copied all but N" when a source is off, and when problems are dismissed during a run.
 @Suite struct CopiedAllButTests {
@@ -110,6 +110,46 @@ private let quick = StallLimits(quiet: .milliseconds(200), perMBBeforeFirstByte:
         if recountedAtOnce { #expect(seen.get().last == .caughtUp(lastCopy: t0)) }
         await engine.recountFinished()
         #expect(await engine.statuses["A"] == .caughtUp(lastCopy: t0))
+    }
+
+    private final class Albums: Source, AlbumListing, @unchecked Sendable {
+        let inner: FakeSource
+        let onLists = Locked<(@Sendable () async -> Void)?>(nil)
+        init(_ inner: FakeSource) { self.inner = inner }
+        var kinds: Set<ItemKind> { inner.kinds }
+        var folderName: String? { inner.folderName }
+        var scope: String { inner.scope }
+        func scan(into sink: ScanSink) async throws { try await inner.scan(into: sink) }
+        func export(_ item: SourceItem, into sink: ByteSink) async throws { try await inner.export(item, into: sink) }
+        func release(_ item: SourceItem) async { await inner.release(item) }
+        func albumLists() async -> [String: [String]] { await onLists.get()?(); return [:] }
+    }
+
+    /// Dismissed after N was counted but before it is shown, while the lists are written.
+    @Test func dismissingWhileTheListsAreWrittenCounts() async throws {
+        let two = try Two()
+        defer { two.cleanUp() }
+        let albums = Albums(two.source)
+        let engine = two.engine(["A"], sources: [albums])
+        await engine.scanAndRun(full: false)
+        two.clock.set(t0.addingTimeInterval(31 * day))
+        try setReadable(false, two.url(item("a")))
+        defer { try? setReadable(true, two.url(item("a"))) }
+        await engine.scanAndRun(full: false)
+        #expect(await engine.statuses["A"] == .copiedAllBut(failed: 1, lastCopy: t0))
+
+        let ledger = two.ledger
+        albums.onLists.set {
+            try? ledger.dismissProblems((try? ledger.problems(for: "A")) ?? [], for: "A")
+            await engine.recountFinished()
+        }
+        let shown = Locked<[ArchiveStatus?]>([])
+        await engine.setBeforeAuditCheck {
+            let status = await engine.statuses["A"]
+            shown.update { $0.append(status) }
+        }
+        await engine.scanAndRun(full: false)
+        #expect(shown.get().first == .caughtUp(lastCopy: t0))
     }
 
     /// Dismissed while the copies are being checked, then the check finds another it can't
@@ -213,11 +253,17 @@ private let quick = StallLimits(quiet: .milliseconds(200), perMBBeforeFirstByte:
         writer.stallLimits = quick
         // The read-back is two reads (the bytes, then the end); the third is of the old file.
         writer.duringEachRead = { if reads.update({ n -> Int in n += 1; return n }) > 2 { hang(until: release) } }
+        let askedAfter = Locked(false)
+        writer.whenLookingForRoot = { if reads.get() > 2 { askedAfter.set(true) } }
         let started = ContinuousClock.now
         await #expect(throws: WriteError.destinationGone) {
             _ = try await writer.write(relativePath: "a.jpg", expectedSize: 3) { try $0.write(Data("new".utf8)) }
         }
         #expect(ContinuousClock.now - started < .seconds(2))
+        // The old file's read is what was given up on, not the read-back's.
+        #expect(reads.get() == 3)
+        // Nor was anything more asked of the destination that stopped answering.
+        #expect(!askedAfter.get())
         #expect(try Data(contentsOf: target) == Data("old".utf8))
         #expect(await eventually { (try? FileManager.default.contentsOfDirectory(atPath: root.path)) == ["a.jpg"] })
     }
@@ -267,6 +313,52 @@ private let quick = StallLimits(quiet: .milliseconds(200), perMBBeforeFirstByte:
         #expect(ContinuousClock.now - started < .seconds(2))
         #expect(try ledger.problems(for: "A").isEmpty)
         #expect(try ledger.stats(for: "A").pending == 0)
+    }
+
+    /// One copy never answers but the NAS does: it is listed, and the rest are still checked,
+    /// rather than every run's check ending at it without a word.
+    @Test func oneStuckCopyDoesNotEndTheCheck() async throws {
+        let root = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = FakeSource(items: [item("a"), item("b")])
+        let ledger = try Ledger(url: URL(fileURLWithPath: ":memory:"))
+        let clock = Locked(t0)
+        let engine = Engine(ledger: ledger, sources: [source],
+                            destinations: [Destination(id: "A", name: "A", bookmark: Data())],
+                            resolver: FakeResolver(.success(root)), disk: FakeDisk(100_000_000_000),
+                            now: { clock.get() })
+        await engine.scanAndRun(full: false)
+        #expect(await engine.statuses["A"] == .caughtUp(lastCopy: t0))
+        clock.set(t0.addingTimeInterval(31 * day))
+        let release = Locked(false), checks = Locked(0), reads = Locked(0)
+        defer { release.set(true) }
+        await engine.setStallLimits(quick)
+        await engine.setBeforeAuditCheck { checks.update { $0 += 1 } }
+        // Only the first copy checked hangs.
+        await engine.setDuringEachRead {
+            guard checks.get() > 0 else { return }
+            if reads.update({ n -> Int in n += 1; return n }) == 1 { hang(until: release) }
+        }
+        await engine.scanAndRun(full: false)
+        #expect(checks.get() == 2)
+        #expect(try ledger.problems(for: "A").count == 1)
+        #expect(await engine.statuses["A"] == .copiedAllBut(failed: 1, lastCopy: t0))
+        // It reads fine at the next check: no longer listed.
+        await engine.scanAndRun(full: false)
+        #expect(try ledger.problems(for: "A").isEmpty)
+        #expect(await engine.statuses["A"] == .caughtUp(lastCopy: t0))
+    }
+
+    /// A read-back that fails with the network's own timeout, not given up on here.
+    @Test func aTimedOutReadBackLeavesNoTempFile() async throws {
+        let root = try makeFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var writer = SafeWriter(root: root)
+        writer.beforeReadBack = { _ in throw POSIXError(.ETIMEDOUT) }
+        await #expect(throws: WriteError.destinationGone) {
+            _ = try await writer.write(relativePath: "a.jpg", expectedSize: 3) { try $0.write(Data("new".utf8)) }
+        }
+        #expect(await eventually { (try? FileManager.default.contentsOfDirectory(atPath: root.path)) == [] })
     }
 
     /// Cancelled part way through a file: that is no verdict on the copy either.

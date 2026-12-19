@@ -94,6 +94,8 @@ public struct SafeWriter: Sendable {
     var duringFinish: (@Sendable () -> Void)?
     /// For tests: runs before each read of a read-back, as a slow or stuck read would.
     var duringEachRead: (@Sendable () -> Void)?
+    /// For tests: runs each time the destination's root is looked for, which can hang too.
+    var whenLookingForRoot: (@Sendable () -> Void)?
 
     public init(root: URL, now: @escaping @Sendable () -> Date = Date.init) {
         self.root = root
@@ -185,10 +187,14 @@ public struct SafeWriter: Sendable {
                 throw given.error
             }
         } catch {
-            if leftBehind {
+            if leftBehind || Self.isNetworkLoss(error) {
                 // The destination isn't answering, so nothing more is asked of it on this
-                // thread: the temp file is removed from another (or by a later sweep).
-                DispatchQueue.global(qos: .utility).async { try? FileManager.default.removeItem(at: temp) }
+                // thread: the temp file is closed and removed from another (or by a later sweep).
+                let open = sink
+                DispatchQueue.global(qos: .utility).async {
+                    open?.abandon()
+                    try? FileManager.default.removeItem(at: temp)
+                }
                 throw Self.isNetworkLoss(error) ? WriteError.destinationGone : error
             }
             sink?.abandon()
@@ -525,6 +531,7 @@ public struct SafeWriter: Sendable {
     // MARK: - Helpers
 
     private func rootExists() -> Bool {
+        whenLookingForRoot?()
         var isDirectory: ObjCBool = false
         return FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory) && isDirectory.boolValue
     }
@@ -534,9 +541,10 @@ public struct SafeWriter: Sendable {
     /// out. File system errors become `.io`; anything else (such as a `SourceReadError`) is
     /// passed through.
     private func failure(_ error: Error) -> Error {
+        if error is CancellationError { return error }
         // The error first: looking for the root of a destination that isn't answering can hang.
         if Self.isNetworkLoss(error) || !rootExists() { return WriteError.destinationGone }
-        if error is WriteError || error is CancellationError || error is SourceReadError { return error }
+        if error is WriteError || error is SourceReadError { return error }
         guard error is POSIXError || error is CocoaError else { return error }
         if Self.isDiskFull(error) { return WriteError.destinationFull(error.localizedDescription) }
         return WriteError.io(error.localizedDescription)

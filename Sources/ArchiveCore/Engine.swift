@@ -101,9 +101,14 @@ public actor Engine {
     /// Copies that couldn't be read back (and were listed) when "Copied all but N" was
     /// published, so a recount after dismissing knows how many of the N were those.
     private var unreadableWhenFinished: [DestinationID: Int] = [:]
+    /// The same, when `run` counted the N it returned: the lists are written before it is
+    /// published, and a problem may be dismissed meanwhile.
+    private var unreadableWhenCounted: [DestinationID: Int] = [:]
     /// For tests: handed to every writer, see `SafeWriter.beforeReadBack`.
     private var beforeReadBack: (@Sendable (URL) throws -> Void)?
     private var stallLimits = StallLimits.standard
+    /// For tests: handed to every writer, see `SafeWriter.duringEachRead`.
+    private var duringEachRead: (@Sendable () -> Void)?
     /// For tests: replaces every writer's `SafeWriter.turnOffCaching`.
     private var turnOffCaching: (@Sendable (Int32) -> Int32)?
     /// For tests: runs before each file the audit checks.
@@ -195,6 +200,11 @@ public actor Engine {
         stallLimits = limits
     }
 
+    /// For tests: runs before each read of a read-back or check.
+    func setDuringEachRead(_ hook: (@Sendable () -> Void)?) {
+        duringEachRead = hook
+    }
+
     /// For tests: how each writer turns caching off before a read-back.
     func setTurnOffCaching(_ body: (@Sendable (Int32) -> Int32)?) {
         turnOffCaching = body
@@ -229,6 +239,7 @@ public actor Engine {
         var writer = SafeWriter(root: root, now: now)
         writer.beforeReadBack = beforeReadBack
         writer.stallLimits = stallLimits
+        writer.duringEachRead = duringEachRead
         if let turnOffCaching { writer.turnOffCaching = turnOffCaching }
         return writer
     }
@@ -620,9 +631,14 @@ public actor Engine {
         let bad: [String]
         do {
             let result = try await auditor.run(destination: destination.id, root: root, reader: writer,
-                                               timeLimit: Self.auditSlice) { [weak self] in
-                await self?.auditShouldStop() ?? true
-            }
+                                               timeLimit: Self.auditSlice,
+                                               stillAnswers: { [resolver] in
+                                                   // The resolver writes a probe file.
+                                                   if case .success = await resolver.resolve(destination) { return true }
+                                                   return false
+                                               }, shouldStop: { [weak self] in
+                                                   await self?.auditShouldStop() ?? true
+                                               })
             bad = result.bad
             if result.checked > 0 || !result.bad.isEmpty || !result.unreadable.isEmpty {
                 log?("Checked \(result.checked) \(result.checked == 1 ? "copy" : "copies") at \(destination.name): "
@@ -686,7 +702,13 @@ public actor Engine {
         if let reason = checksumsErrors[destination.id] {
             publish(.needsAttention(StatusWords.checksumsError(reason)), for: destination.id)
         } else {
+            let counted = unreadableWhenCounted.removeValue(forKey: destination.id)
             publish(caughtUp, for: destination.id)
+            if case .copiedAllBut = caughtUp, let counted {
+                // A problem dismissed while the lists were written lowers N now.
+                unreadableWhenFinished[destination.id] = counted
+                recountFinished()
+            }
         }
         return true
     }
@@ -938,6 +960,7 @@ public actor Engine {
     }
 
     private func run(_ destination: Destination, full: Bool) async -> ArchiveStatus {
+        unreadableWhenCounted[destination.id] = nil
         let root: URL
         switch await resolver.resolve(destination) {
         case .failure(let problem):
@@ -1117,6 +1140,7 @@ public actor Engine {
             let lastCopy = (try? ledger.lastCopy(for: destination.id)) ?? nil
             // A copy that couldn't be read back isn't known to be good, so it isn't caught up.
             let unreadable = (try? unreadableCount(for: destination.id)) ?? 0
+            unreadableWhenCounted[destination.id] = unreadable
             if stats.pending == 0 {
                 return unreadable == 0 ? .caughtUp(lastCopy: lastCopy) : .copiedAllBut(failed: unreadable, lastCopy: lastCopy)
             }

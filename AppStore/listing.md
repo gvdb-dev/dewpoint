@@ -73,6 +73,27 @@ DewPoint is free for your Photos and iCloud Drive to one destination. DewPoint P
 PRIVATE
 No account, no tracking, no ads. Nothing leaves your Mac except to the folders you choose. The code of the free app is open on GitHub.
 
+## What's New (1.0.1) [4000]
+
+This update makes copying faster, and DewPoint clearer and more careful about what is safe.
+
+SAFER
+• Each run looks for a few of your copies on the NAS. If one has gone missing, every copy is checked and the missing ones are copied again.
+• A copy that can't be read back no longer counts as safe.
+• A few files that keep failing no longer hold up the rest.
+• If the NAS or iCloud stops answering partway through a file, DewPoint gives up on that file and tries it again later.
+• Copying now pauses on the space that is really free on your Mac.
+
+FASTER
+• Less waiting between files in a large library.
+• Big photo imports and folders with thousands of files are handled much faster.
+• Changing a setting no longer restarts copying at every click.
+
+CLEARER
+• "Needs a look" now opens the place to fix the problem, when there is something you can do.
+• Problems are grouped by reason. Each group says what happens next and whether it's safe to dismiss, and you can dismiss a whole group at once.
+• Settings can show you the activity log, useful when you ask for help.
+
 ## What's New (1.0)
 
 First release.

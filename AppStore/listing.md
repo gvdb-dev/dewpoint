@@ -81,6 +81,7 @@ DewPoint now bothers you only when there is something to look at.
 • DewPoint says "Needs a look" once a file has kept failing for a day, or at once when the NAS is full, a copy there is missing or damaged, or a file left your library before it was copied.
 • The Problems window says why each group needs a look, and what to do about it.
 • Deleting a photo, or undoing an edit, no longer leaves a problem behind when a good copy is already on the NAS.
+• DewPoint now pauses below 10 GB free instead of 20, so macOS gets the chance to clear space and copying can carry on. If you chose another limit in Settings, it stays as it is.
 
 ## What's New (1.0.1) [4000]
 

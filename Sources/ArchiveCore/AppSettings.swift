@@ -21,8 +21,9 @@ public struct SourceFolder: Codable, Equatable, Identifiable, Sendable {
 /// Everything the user set, and what the app remembers between launches.
 public struct AppSettings: Codable, Sendable {
     /// The version of this file's format, saved in it so a later version can tell which it
-    /// reads. A file without one is 1.0's: the same format, as 1.0 saves without it.
-    public static let currentVersion = 1
+    /// reads. A file without one is 1.0's, read as version 1. Version 2 (1.0.2) has the same
+    /// keys, with a default disk floor of 10 GB instead of 20.
+    public static let currentVersion = 2
     /// Always this version's: what is saved is in this version's format, whatever was read.
     public private(set) var version = AppSettings.currentVersion
     public var setupDone = false
@@ -46,7 +47,9 @@ public struct AppSettings: Codable, Sendable {
     public var lastReminded: [DestinationID: Date] = [:]
     public var schedule: RunSchedule = .hourly
     public var reminderDays = 7
-    public var diskFloorGB = 20
+    /// Below about 12 GB free, macOS clears the originals Photos fetched, up to about 15 GB
+    /// free. A floor above that can pause DewPoint before macOS clears anything, for good.
+    public var diskFloorGB = 10
     /// When the last run started.
     public var lastRun: Date?
     /// Destinations whose every copy is to be checked in the next run that reaches them
@@ -126,6 +129,9 @@ public struct AppSettings: Codable, Sendable {
         schedule = try c.decodeIfPresent(RunSchedule.self, forKey: .schedule) ?? d.schedule
         reminderDays = try c.decodeIfPresent(Int.self, forKey: .reminderDays) ?? d.reminderDays
         diskFloorGB = try c.decodeIfPresent(Int.self, forKey: .diskFloorGB) ?? d.diskFloorGB
+        // The default before version 2, saved whether or not it was chosen.
+        let savedVersion = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        if savedVersion < 2, diskFloorGB == 20 { diskFloorGB = d.diskFloorGB }
         lastRun = try c.decodeIfPresent(Date.self, forKey: .lastRun)
         fullCheckDue = try c.decodeIfPresent(Set<DestinationID>.self, forKey: .fullCheckDue) ?? d.fullCheckDue
     }

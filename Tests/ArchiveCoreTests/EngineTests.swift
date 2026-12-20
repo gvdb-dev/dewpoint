@@ -85,7 +85,8 @@ private struct Rig {
     /// Every line the engine logs, in order.
     let logged = Locked<[String]>([])
 
-    init(items: [SourceItem], sources extra: [any Source] = [], free: Int64 = 100 * gb) throws {
+    init(items: [SourceItem], sources extra: [any Source] = [], free: Int64 = 100 * gb,
+         floor: Int64 = 20 * gb) throws {
         root = FileManager.default.temporaryDirectory
             .appendingPathComponent("engine-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -94,7 +95,7 @@ private struct Rig {
         resolver = FakeResolver(.success(root))
         disk = FakeDisk(free)
         engine = Engine(ledger: ledger, sources: [source] + extra, destinations: [destination],
-                        resolver: resolver, disk: disk, now: { [clock] in clock.get() },
+                        resolver: resolver, disk: disk, floor: floor, now: { [clock] in clock.get() },
                         fileExists: { [statFails] url in
                             if statFails.get() { throw POSIXError(.ETIMEDOUT) }
                             return try Engine.fileExists(url)
@@ -278,7 +279,7 @@ private struct Rig {
         await rig.engine.scanAll()
         await rig.engine.runOnce(full: false)
         #expect(await rig.status() == .pausedLowDisk(free: 19 * gb))
-        // Paused, so resuming still needs the margin above the new floor: 15 GB.
+        // Paused, so resuming still needs the margin above the new floor: 13 GB.
         await rig.engine.setFloor(10 * gb)
         await rig.engine.runOnce(full: false)
         #expect(rig.source.exported.get() == ["a", "b", "c"])
@@ -312,7 +313,7 @@ private struct Rig {
         let made = Engine(ledger: ledger, sources: [source],
                           destinations: [Destination(id: "A", name: "Synology", bookmark: Data()),
                                          Destination(id: "B", name: "Backup Disk", bookmark: Data())],
-                          resolver: resolver, disk: FakeDisk(19 * gb), now: { t0 })
+                          resolver: resolver, disk: FakeDisk(19 * gb), floor: 20 * gb, now: { t0 })
         engine.set(made)
         await made.scanAll()
         await made.runOnce(full: false)
@@ -357,6 +358,25 @@ private struct Rig {
         await rig.engine.scanAll()
         await rig.engine.runOnce(full: false)
         #expect(rig.source.exported.get().last == "d")
+    }
+
+    /// macOS clears space only up to about 14.8 GB free, so a pause at the default floor has
+    /// to end by then, or it never does.
+    @Test func aPauseAtTheDefaultFloorEndsWhereMacOSStopsClearing() async throws {
+        let rig = try Rig(items: threeItems(), free: 9 * gb, floor: AppSettings().diskFloorBytes)
+        defer { rig.cleanUp() }
+        await rig.engine.scanAll()
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .pausedLowDisk(free: 9 * gb))
+
+        rig.disk.free.set(12 * gb)
+        await rig.engine.runOnce(full: false)
+        #expect(await rig.status() == .pausedLowDisk(free: 12 * gb))
+
+        rig.disk.free.set(14_800_000_000)
+        await rig.engine.runOnce(full: false)
+        #expect(rig.source.exported.get() == ["a", "b", "c"])
+        #expect(await rig.status() == .caughtUp(lastCopy: t0))
     }
 
     @Test func photosAccessDeniedNeedsAttention() async throws {

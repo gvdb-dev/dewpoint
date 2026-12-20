@@ -10,8 +10,10 @@ public protocol DiskSpace: Sendable {
 /// and never deletes anything at a destination.
 public actor Engine {
     static let batchSize = 50
-    /// Once paused for low disk, copying resumes only at floor plus this.
-    static let resumeMargin: Int64 = 5_000_000_000
+    /// Once paused for low disk, copying resumes only at floor plus this. At the
+    /// default floor of 10 GB that is 13 GB: less than the 14.8 GB or so macOS stops
+    /// clearing space at, or a pause would never end.
+    static let resumeMargin: Int64 = 3_000_000_000
     /// Files in the moving average used for the time estimate.
     static let rateWindow = 20
     /// Write failures (or timed-out copies) in a row, with no success between, that stop a
@@ -162,7 +164,7 @@ public actor Engine {
     /// reaches them, full or not; `fullChecksDone` says when that has happened.
     public init(ledger: Ledger, sources: [any Source], destinations: [Destination],
                 resolver: any DestinationResolver, disk: any DiskSpace,
-                floor: Int64 = 20_000_000_000,
+                floor: Int64 = 10_000_000_000,
                 now: @escaping @Sendable () -> Date = Date.init,
                 fullCheck: Set<DestinationID> = [],
                 fileExists: @escaping @Sendable (URL) throws -> Bool = Engine.fileExists,

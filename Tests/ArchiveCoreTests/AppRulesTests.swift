@@ -218,8 +218,8 @@ import Testing
         let settings = AppSettings()
         #expect(settings.schedule == .hourly)
         #expect(settings.reminderDays == 7)
-        #expect(settings.diskFloorGB == 20)
-        #expect(settings.diskFloorBytes == 20_000_000_000)
+        #expect(settings.diskFloorGB == 10)
+        #expect(settings.diskFloorBytes == 10_000_000_000)
         #expect(settings.photosOn && settings.sharedAlbumsOn && settings.driveOn)
         #expect(!settings.setupDone)
         #expect(settings.destinations.isEmpty && settings.folders.isEmpty)
@@ -254,11 +254,30 @@ import Testing
         #expect(settings.setupDone)
         #expect(settings.reminderDays == 3)
         #expect(settings.schedule == .hourly)
-        #expect(settings.diskFloorGB == 20)
+        #expect(settings.diskFloorGB == 10)
+    }
+
+    /// Versions before 1.0.2 saved their default of 20 GB, where macOS doesn't clear space
+    /// and a pause may never end. It moves to 10 GB once; anything else was chosen.
+    @Test func theOldDefaultDiskFloorMovesOnce() throws {
+        func floor(_ json: String) throws -> Int {
+            try JSONDecoder().decode(AppSettings.self, from: Data(json.utf8)).diskFloorGB
+        }
+        #expect(try floor(#"{"diskFloorGB": 20}"#) == 10)
+        #expect(try floor(#"{"version": 1, "diskFloorGB": 20}"#) == 10)
+        #expect(try floor(#"{"version": 1, "diskFloorGB": 15}"#) == 15)
+        #expect(try floor(#"{"version": 1, "diskFloorGB": 50}"#) == 50)
+        #expect(try floor(#"{"version": 2, "diskFloorGB": 20}"#) == 20)
+
+        // 20 GB chosen from now on is kept.
+        var settings = AppSettings()
+        settings.diskFloorGB = 20
+        let back = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+        #expect(back.diskFloorGB == 20)
     }
 
     /// The file says which version of its format it is. 1.0 reads it as before (it ignores
-    /// keys it doesn't know) and saves without it; a file with none is 1.0's, version 1.
+    /// keys it doesn't know) and saves without it; a file with none is 1.0's, read as version 1.
     @Test func settingsSayTheirVersion() throws {
         func savedVersion(_ settings: AppSettings) throws -> Int? {
             let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(settings)) as? [String: Any]
@@ -266,17 +285,17 @@ import Testing
         }
         var settings = AppSettings()
         settings.setupDone = true
-        #expect(AppSettings.currentVersion == 1)
-        #expect(try savedVersion(settings) == 1)
+        #expect(AppSettings.currentVersion == 2)
+        #expect(try savedVersion(settings) == 2)
         let back = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
-        #expect(back.setupDone && back.version == 1)
+        #expect(back.setupDone && back.version == 2)
 
         // A later version's file, with keys this one doesn't know, keeps its setup, and is
         // saved again as this version's, which it then is.
-        let later = #"{"version": 2, "setupDone": true, "reminderDays": 3, "somethingNew": {"a": 1}}"#
+        let later = #"{"version": 3, "setupDone": true, "reminderDays": 3, "somethingNew": {"a": 1}}"#
         let read = try JSONDecoder().decode(AppSettings.self, from: Data(later.utf8))
         #expect(read.setupDone && read.reminderDays == 3)
-        #expect(try savedVersion(read) == 1)
+        #expect(try savedVersion(read) == 2)
     }
 
     @Test func scopesThatAreOff() {

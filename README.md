@@ -1,8 +1,15 @@
 # DewPoint
 
-A Mac menu bar app that copies your iCloud Photos and iCloud Drive to a NAS, so you hold your own archive.
+If your only full copy of your photos is in iCloud, a deleted photo is gone from everywhere. DewPoint is a Mac menu bar app that copies your iCloud Photos and iCloud Drive to a NAS or drive you own, checks every copy, and never deletes one.
 
-Requires macOS 15.
+![DewPoint's menu bar panel, copying to a NAS with every copy checked](AppStore/Screenshots/1-every-copy-checked.png)
+
+- **Originals, in plain folders.** Live Photos with their video, RAW, and both versions of an edited photo, by year and month.
+- **One file at a time.** Your Mac does not need room for the whole library.
+- **Waits for your NAS.** It stops when the NAS is off and catches up when it is back.
+- **Private.** No account and no tracking.
+
+It needs macOS 15 or later. The App Store version is waiting for Apple's review: [DewPoint's page](https://gvdb.dev/apps/dewpoint/) has more, and the link once it is out. Until then you can build it from this source.
 
 ## Test
 
@@ -25,6 +32,11 @@ the rules (paths, ledger, verified copies, status words, schedule) live in `Arch
 
 The app writes a log of every status change, copy, check and audit to
 `~/Library/Containers/app.gvdb.DewPoint/Data/Documents/dewpoint.log`.
+
+## Related
+
+- [What to check when an app says "privacy first"](https://gvdb.dev/writing/what-privacy-first-should-mean/)
+- More open source from gvdb: [gvdb.dev/open-source](https://gvdb.dev/open-source/)
 
 ## Licence
 
